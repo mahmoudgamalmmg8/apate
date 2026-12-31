@@ -59,7 +59,7 @@ Step 5/5 Report: Verdict=ADEQUATE_WITH_CAVEATS -> reports/router_auto_report.htm
 ### 1. Clone and install
 
 ```bash
-git clone https://github.com/<your-username>/apate.git
+git clone https://github.com/mahmoudgamalmmg8/apate.git
 cd apate
 
 # Sets up .venv, installs requirements.txt, checks host tools, and fetches local generic kernels

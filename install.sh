@@ -94,7 +94,7 @@ fi
 
 if [[ -n "$VENV_DIR" && -x "${VENV_DIR}/bin/pip" ]]; then
   echo "[STEP] Installing Python dependencies from requirements.txt into .venv..."
-  "${VENV_DIR}/bin/pip" install --quiet --upgrade pip
+  "${VENV_DIR}/bin/pip" install --quiet --upgrade pip setuptools wheel
   if [[ "$WITH_DEV" -eq 1 ]]; then
     "${VENV_DIR}/bin/pip" install --quiet -r "${ROOT_DIR}/requirements-dev.txt"
   else
@@ -104,6 +104,7 @@ if [[ -n "$VENV_DIR" && -x "${VENV_DIR}/bin/pip" ]]; then
   echo "[OK] Installed APATE into ${VENV_DIR} (run via ./apate or ${VENV_DIR}/bin/apate)"
 else
   echo "[STEP] Installing Python dependencies into user environment..."
+  python3 -m pip install --user --quiet setuptools wheel || true
   if [[ "$WITH_DEV" -eq 1 ]]; then
     python3 -m pip install --user -r "${ROOT_DIR}/requirements-dev.txt"
   else
