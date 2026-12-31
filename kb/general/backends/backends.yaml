@@ -1,0 +1,86 @@
+schema_version: "1.1.0"
+backends:
+  - backend_id: "penguin"
+    version: "1.0.0"
+    supported_domains: ["embedded_linux"]
+    supported_targets:
+      - "mips"
+      - "mips32le"
+      - "mips32be"
+      - "mips32le_o32"
+      - "mips32be_o32"
+      - "arm"
+      - "armle"
+      - "armle_sf"
+      - "armle_hf"
+      - "aarch64"
+      - "aarch64_le"
+      - "x86"
+      - "x86_64"
+    execution_levels: [4]
+    supports_vendor_ko: false
+    privilege_model: "internal_vm_tun"
+    required_isolation_tier: "TIER_S1_KVM_VM"
+    instrumentation_tiers: ["T1_INTERACTION", "T3_DIFFERENTIAL_SENSITIVITY"]
+    supported_pseudofiles: ["/proc/*", "/dev/*", "/sys/*", "ioctl_models"]
+    snapshot_support: true
+    observability_score: 9
+    overlay_score: 10
+    known_limitations:
+      - "Substituted generic Linux kernel (no vendor binary .ko loading)"
+  - backend_id: "firmenstein"
+    version: "1.0.0"
+    supported_domains: ["embedded_linux"]
+    supported_targets:
+      - "mips"
+      - "mips32le"
+      - "mips32be"
+      - "mips32le_o32"
+      - "mips32be_o32"
+      - "arm"
+      - "armle"
+      - "armle_sf"
+      - "armle_hf"
+      - "aarch64"
+      - "aarch64_le"
+      - "x86"
+      - "x86_64"
+    execution_levels: [2, 3]
+    supports_vendor_ko: false
+    privilege_model: "internal_vm_chroot_qemu_user"
+    required_isolation_tier: "TIER_S1_KVM_VM"
+    instrumentation_tiers: ["T1_INTERACTION", "T3_DIFFERENTIAL_SENSITIVITY"]
+    supported_pseudofiles: ["api_interventions", "nvram_hooks", "socket_bind_hooks"]
+    snapshot_support: true
+    observability_score: 8
+    overlay_score: 9
+    known_limitations:
+      - "User-space only (no kernel, firewall, or driver fidelity)"
+  - backend_id: "direct-qemu"
+    version: "1.0.0"
+    supported_domains: ["embedded_linux"]
+    supported_targets:
+      - "mips"
+      - "mips32le"
+      - "mips32be"
+      - "mips32le_o32"
+      - "mips32be_o32"
+      - "arm"
+      - "armle"
+      - "armle_sf"
+      - "armle_hf"
+      - "aarch64"
+      - "aarch64_le"
+      - "x86"
+      - "x86_64"
+    execution_levels: [2, 4]
+    supports_vendor_ko: false
+    privilege_model: "unprivileged"
+    required_isolation_tier: "TIER_S1_KVM_VM"
+    instrumentation_tiers: ["T1_INTERACTION", "T3_DIFFERENTIAL_SENSITIVITY"]
+    supported_pseudofiles: []
+    snapshot_support: true
+    observability_score: 6
+    overlay_score: 5
+    known_limitations:
+      - "Zero automated vendor heuristics (NVRAM, vendor init, NICs)"

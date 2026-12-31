@@ -1,0 +1,64 @@
+schema_version: "1.1.0"
+signatures:
+  - sig_id: "FS_MISSING_MTD"
+    version: "1.0.0"
+    milestone_scope: "M3_ROOTFS_MOUNT"
+    telemetry_match_rule: "/dev/mtd"
+    root_cause_class: "MISSING_VIRTUAL_MTD_DEVICE"
+    candidate_tx_ids: ["tx.linux.dev.mtd_pseudofile"]
+    unresolvable_hardware_flag: false
+    notes: "Missing /dev/mtdblock* device node during rootfs or config mount"
+
+  - sig_id: "FS_MISSING_NIC"
+    version: "1.0.0"
+    milestone_scope: "M5_NETWORK_READY"
+    telemetry_match_rule: "SIOCSIFADDR"
+    root_cause_class: "MISSING_VIRTUAL_NIC"
+    candidate_tx_ids: ["tx.linux.net.synthesize_nic"]
+    unresolvable_hardware_flag: false
+    notes: "Hardcoded vendor interface (e.g. br0/eth0.1) absent in emulated kernel"
+
+  - sig_id: "FS_MISSING_NVRAM_KEY"
+    version: "1.0.0"
+    milestone_scope: "M6_TARGET_SERVICE_ALIVE"
+    telemetry_match_rule: "nvram_get"
+    root_cause_class: "MISSING_NVRAM_KEY"
+    candidate_tx_ids: ["tx.linux.nvram.defaults_overlay"]
+    unresolvable_hardware_flag: false
+    notes: "Target daemon aborted or failed after NULL return from nvram_get()"
+
+  - sig_id: "FS_MISSING_DYNAMIC_LINKER"
+    version: "1.0.0"
+    milestone_scope: "M3_ROOTFS_MOUNT"
+    telemetry_match_rule: "Could not open '/lib/ld-"
+    root_cause_class: "MISSING_ROOTFS_DYNAMIC_LINKER"
+    candidate_tx_ids: []
+    unresolvable_hardware_flag: false
+    notes: "Rootfs partition lacks dynamic linker (e.g. /lib/ld-uClibc.so.0 resides in separate/encrypted MTD rootfs)"
+
+  - sig_id: "FS_MISSING_VENDOR_DEV_NODE"
+    version: "1.0.0"
+    milestone_scope: "M6_TARGET_SERVICE_ALIVE"
+    telemetry_match_rule: "open(\"/dev/"
+    root_cause_class: "MISSING_VENDOR_CHAR_DEVICE"
+    candidate_tx_ids: ["tx.linux.dev.mtd_pseudofile"]
+    unresolvable_hardware_flag: false
+    notes: "Target daemon opened vendor /dev/* char device (e.g. /dev/ar7100_flash_chrdev); requires PENGUIN pseudofile model inside KVM VM"
+
+  - sig_id: "FS_NON_ROOT_IPC_OR_PERM"
+    version: "1.0.0"
+    milestone_scope: "M6_TARGET_SERVICE_ALIVE"
+    telemetry_match_rule: "errno=13 (Permission denied)"
+    root_cause_class: "NON_ROOT_USERNS_OR_VM_REQUIRED"
+    candidate_tx_ids: []
+    unresolvable_hardware_flag: false
+    notes: "Target daemon requires uid=0 inside full-system KVM VM or unprivileged userns (shmat/000-mode file open)"
+
+  - sig_id: "FS_UNRESOLVABLE_HW_CRYPTO"
+    version: "1.0.0"
+    milestone_scope: "M6_TARGET_SERVICE_ALIVE"
+    telemetry_match_rule: "physical eFUSE key required"
+    root_cause_class: "UNRESOLVABLE_PHYSICAL_CRYPTO_SILICON"
+    candidate_tx_ids: []
+    unresolvable_hardware_flag: true
+    notes: "Requires hardware-bound OTP/eFUSE/HSM silicon unavailable in software"

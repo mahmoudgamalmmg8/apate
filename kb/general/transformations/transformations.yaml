@@ -1,0 +1,60 @@
+schema_version: "1.1.0"
+transformations:
+  - tx_id: "tx.linux.dev.mtd_pseudofile"
+    version: "1.0.0"
+    activation_evidence_rule: "open('/dev/mtd*') ENOENT"
+    target_component_role: "LINUX_USERSPACE"
+    supported_backends: ["penguin", "direct-qemu", "firmenstein"]
+    overlay_delta:
+      pseudofiles:
+        "/dev/mtdblock0": "virtual_mtd_64k_zero"
+    validation_probe: "check_m3_rootfs_mount"
+    reversal_method: "drop_overlay_entry:pseudofiles:/dev/mtdblock0"
+    fidelity_impact: "SYNTHESIZED"
+    kb_namespace: "GENERAL"
+    known_limitations: "Zero-filled virtual MTD partition; lacks factory calibration data"
+
+  - tx_id: "tx.linux.net.synthesize_nic"
+    version: "1.0.0"
+    activation_evidence_rule: "SIOCSIFADDR ENODEV"
+    target_component_role: "LINUX_USERSPACE"
+    supported_backends: ["penguin", "direct-qemu", "firmenstein"]
+    overlay_delta:
+      network:
+        virtual_nics: ["br0", "eth0", "eth0.1"]
+    validation_probe: "check_m5_network_ready"
+    reversal_method: "drop_overlay_entry:network:virtual_nics"
+    fidelity_impact: "CONFIG"
+    kb_namespace: "GENERAL"
+    known_limitations: "Software bridge without hardware switch VLAN offload"
+
+  - tx_id: "tx.linux.nvram.defaults_overlay"
+    version: "1.0.0"
+    activation_evidence_rule: "nvram_get NULL miss"
+    target_component_role: "CONFIG_STORE"
+    supported_backends: ["penguin", "direct-qemu", "firmenstein"]
+    overlay_delta:
+      nvram:
+        lan_ipaddr: "192.168.1.1"
+        lan_netmask: "255.255.255.0"
+        http_username: "admin"
+        http_passwd: "apate_inferred_default"
+    validation_probe: "check_m6_service_alive_and_tier3_sensitivity"
+    reversal_method: "drop_overlay_entry:nvram"
+    fidelity_impact: "SYNTHESIZED"
+    kb_namespace: "GENERAL"
+    known_limitations: "Inferred NVRAM defaults must be audited via Tier 3 sensitivity probes"
+
+  - tx_id: "tx.linux.auth.disable_check"
+    version: "1.0.0"
+    activation_evidence_rule: "auth_gate_stub"
+    target_component_role: "SERVICE_BINARY"
+    supported_backends: ["penguin", "firmenstein"]
+    overlay_delta:
+      env:
+        APATE_BYPASS_AUTH: "1"
+    validation_probe: "never_for_web_auth"
+    reversal_method: "drop_overlay_entry:env:APATE_BYPASS_AUTH"
+    fidelity_impact: "STUB"
+    kb_namespace: "GENERAL"
+    known_limitations: "FORBIDDEN for WEB_AUTH objectives; invalidates authentication testing"

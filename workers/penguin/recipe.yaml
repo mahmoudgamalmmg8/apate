@@ -1,0 +1,8 @@
+worker_id: penguin
+description: "Tier S1 PENGUIN Level 4 Full-System Execution Worker VM"
+base_os: "debian-13-slim-amd64"
+quota_profile: "execution-standard"
+upstream_tools:
+  - name: "PENGUIN"
+    repo: "https://github.com/rehosting/penguin"
+    license: "GPL-2.0 + MIT LL U.S. Gov DFARS Notice"

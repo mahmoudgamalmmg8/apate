@@ -1,0 +1,9 @@
+worker_id: qemu
+description: "Tier S1 Direct QEMU Execution Worker VM (MIPS/ARM/AArch64/x86)"
+base_os: "debian-13-slim-amd64"
+quota_profile: "execution-standard"
+upstream_tools:
+  - name: "qemu-system-misc"
+    license: "GPL-2.0-only (mixed BSD/MIT/LGPL)"
+  - name: "qemu-user"
+    license: "GPL-2.0-only"

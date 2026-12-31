@@ -1,0 +1,18 @@
+worker_id: userspace
+description: "Tier S1 FIRMENSTEIN + GuestWeave Level 2-3 User-Space Execution Worker VM"
+base_os: "debian-13-slim-amd64"
+quota_profile: "execution-standard"
+upstream_tools:
+  - name: "FIRMENSTEIN"
+    repo: "https://github.com/Firmenstein/Firmenstein"
+    license: "Apache-2.0"
+  - name: "GuestWeave"
+    repo: "https://github.com/Firmenstein/GuestWeave"
+    license: "Apache-2.0"
+optional_alternates:
+  - name: "FIRMWELL"
+    repo: "https://github.com/qc9c/FIRMWELL"
+    license: "GPL-3.0-only"
+  - name: "Greenhouse"
+    repo: "https://github.com/sefcom/greenhouse"
+    license: "BSD/mixed + GPL-2.0 QEMU"

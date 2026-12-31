@@ -1,0 +1,48 @@
+suite_id: "web_auth_default"
+objective_category: "WEB_AUTH"
+description: "Declarative WEB_AUTH semantic & differential sensitivity probe suite"
+probes:
+  - probe_id: "probe.web_auth.unauth_reject"
+    tier: "T3_DIFFERENTIAL_SENSITIVITY"
+    steps:
+      - method: "GET"
+        path: "/admin/status"
+        expect_status: [401, 403, 302]
+    assertions:
+      - type: "status_in"
+        values: [401, 403, 302]
+        failure_classification: "DISTORTED"
+        note: "Unauthenticated access to protected endpoint indicates auth bypass or broken mock"
+
+  - probe_id: "probe.web_auth.invalid_creds_reject"
+    tier: "T3_DIFFERENTIAL_SENSITIVITY"
+    steps:
+      - method: "POST"
+        path: "/login"
+        body:
+          username: "admin"
+          password: "definitely_wrong_password_999"
+        expect_status: [401, 403]
+    assertions:
+      - type: "status_in"
+        values: [401, 403]
+        failure_classification: "DISTORTED"
+        note: "Accepting invalid credentials indicates semantic contradiction (e.g. blank NVRAM password)"
+
+  - probe_id: "probe.web_auth.valid_login_and_sensitivity"
+    tier: "T3_DIFFERENTIAL_SENSITIVITY"
+    steps:
+      - method: "POST"
+        path: "/login"
+        body:
+          username: "admin"
+          password: "${nvram:http_passwd}"
+        capture:
+          session_cookie: "Set-Cookie"
+        expect_status: [200, 302]
+    perturbation_deltas:
+      - target_interface: "nvram:http_passwd"
+        perturbed_value: "apate_perturbed_secret_xyz"
+        expect_outcome_change: true
+        sensitivity_classification: "SENSITIVE_CAVEAT"
+        note: "Sensitivity confirms outcome depends on inferred mock; verify factory default on silicon"

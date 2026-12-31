@@ -1,0 +1,14 @@
+suite_id: "network_service_default"
+objective_category: "NETWORK_SERVICE"
+description: "Declarative NETWORK_SERVICE reachability and response coherence probe suite"
+probes:
+  - probe_id: "probe.net.port_reachable"
+    tier: "T1_INTERACTION"
+    steps:
+      - method: "TCP_CONNECT"
+        port: 80
+        expect_open: true
+    assertions:
+      - type: "tcp_connected"
+        failure_classification: "FAIL"
+        note: "Target network daemon must accept TCP connections on expected service port"
