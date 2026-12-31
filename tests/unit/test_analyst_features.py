@@ -99,6 +99,15 @@ class TestSecurityAnalystFeatures(unittest.TestCase):
             (root / "etc/server.key").write_text("-----BEGIN RSA PRIVATE KEY-----\nTEST\n", encoding="utf-8")
             (root / "www/cgi-bin/diag.lua").write_text("os.execute('ping ' .. arg)\n", encoding="utf-8")
 
+            # Noise controls: ELF crypto lib, UI locale label, and frontend JS regex.exec() must NOT false-positive
+            (root / "usr/lib").mkdir(parents=True)
+            (root / "usr/lib/libcrypto.so").write_bytes(_make_minimal_elf32_arm() + b"-----BEGIN RSA PRIVATE KEY-----")
+            (root / "www/locale/en").mkdir(parents=True)
+            (root / "www/locale/en/lan.js").write_text('WPA_PSK: "WPA-PSK"\n', encoding="utf-8")
+            (root / "www/jquery.min.js").write_text("var m = /abc/.exec(str);\n", encoding="utf-8")
+            (root / "usr/lib/lua/luci/controller").mkdir(parents=True)
+            (root / "usr/lib/lua/luci/controller/admin.lua").write_text("luci.sys.call('reboot')\n", encoding="utf-8")
+
             cve_db = Path(td) / "cves.db"
             conn = sqlite3.connect(str(cve_db))
             conn.execute("CREATE TABLE cves(cve_id TEXT, product TEXT, version_prefix TEXT, severity TEXT, summary TEXT)")
@@ -111,8 +120,9 @@ class TestSecurityAnalystFeatures(unittest.TestCase):
             )
             self.assertEqual(triage["summary"]["network_facing_binaries"], 1)
             self.assertEqual(triage["summary"]["network_binaries_missing_nx"], 1)
-            self.assertEqual(triage["summary"]["high_risk_web_routes"], 1)
+            self.assertEqual(triage["summary"]["high_risk_web_routes"], 2)
             self.assertEqual(triage["summary"]["private_keys_found"], 1)
+            self.assertEqual(triage["summary"]["hardcoded_creds_found"], 0)
             self.assertEqual(triage["summary"]["accounts_flagged"], 1)
             self.assertEqual(triage["accounts"][0]["hash_type"], "BLANK_PASSWORD")
             self.assertEqual(triage["summary"]["offline_cve_matches"], 1)

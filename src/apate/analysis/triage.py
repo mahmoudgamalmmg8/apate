@@ -34,7 +34,7 @@ _DANGEROUS_C_SINKS = (
     b"memcpy",
 )
 _SCRIPT_SINK_RE = re.compile(
-    r"\b(os\.execute|io\.popen|eval|system|exec|passthru|shell_exec|popen)\s*\("
+    r"\b(os\.execute|io\.popen|luci\.sys\.call|luci\.sys\.exec|fork_exec|system|passthru|shell_exec|popen)\s*\("
 )
 _NETWORK_BIN_RE = re.compile(
     r"(?:^|/)(httpd|uhttpd|lighttpd|mini_httpd|boa|goahead|nginx|dnsmasq|dropbear|sshd|telnetd|upnpd|miniupnpd|cwmp|tr069|snmpd|hostapd|mosquitto|rtspd|prudynt|.*cgi.*)$",
@@ -44,8 +44,19 @@ _PRIVATE_KEY_RE = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 _HARDCODED_CRED_RE = re.compile(
     rb"(?i)(admin_pass|http_passwd|root_pass|telnet_pass|api_secret|default_password|wpa_psk)\s*[:=]\s*['\"]?([A-Za-z0-9!@#$%^&*._-]{3,48})['\"]?"
 )
-_WEB_ROOT_CANDIDATES = ("www", "var/www", "usr/www", "www/cgi-bin", "JNAP", "usr/share/www")
-_WEB_EXTS = {".cgi", ".lua", ".asp", ".php", ".sh", ".htm", ".html", ".js"}
+_LOCALE_PATH_RE = re.compile(r"(?:^|/)(?:locale|locales|i18n|lang|langs|translations)/", re.I)
+_CRED_PLACEHOLDER_VALS = {"true", "false", "null", "none", "undefined", "string", "object", "password", "passwd"}
+_WEB_ROOT_CANDIDATES = (
+    "www",
+    "var/www",
+    "usr/www",
+    "www/cgi-bin",
+    "JNAP",
+    "usr/share/www",
+    "usr/lib/lua/luci",
+)
+_SERVER_SIDE_WEB_EXTS = {".cgi", ".lua", ".asp", ".php", ".sh", ".py"}
+_WEB_EXTS = _SERVER_SIDE_WEB_EXTS | {".htm", ".html", ".js"}
 
 _VERSION_PATTERNS: list[tuple[str, re.Pattern[bytes]]] = [
     ("busybox", re.compile(rb"BusyBox v([0-9]+\.[0-9]+(?:\.[0-9]+)?)")),
@@ -316,8 +327,9 @@ def run_security_triage_on_dir(
                     cs["sha256"] = hashlib.sha256(data).hexdigest()[:16]
                     elf_findings.append(cs)
 
-            # 2. Private key & hardcoded credential scan (skip huge binaries)
-            if fsize <= 512 * 1024:
+            # 2. Private key & hardcoded credential scan (skip ELF binaries, locales & minified JS)
+            is_elf_file = data[:4] == ELF_MAGIC
+            if fsize <= 512 * 1024 and not is_elf_file:
                 if _PRIVATE_KEY_RE.search(data):
                     private_keys.append(
                         {
@@ -327,15 +339,25 @@ def run_security_triage_on_dir(
                             "evidence_status": EvidenceStatus.OBSERVED.value,
                         }
                     )
-                if any(
-                    rel.startswith(p)
-                    for p in ("etc/", "www/", "usr/sbin/", "bin/", "sbin/", "opt/", "JNAP/")
+                if (
+                    any(
+                        rel.startswith(p)
+                        for p in ("etc/", "www/", "usr/sbin/", "bin/", "sbin/", "opt/", "JNAP/", "usr/lib/lua/luci/")
+                    )
+                    and not _LOCALE_PATH_RE.search(rel)
+                    and not fname.endswith(".min.js")
                 ):
                     for m in _HARDCODED_CRED_RE.finditer(data):
                         if len(hardcoded_creds) >= 60:
                             break
                         k = m.group(1).decode("ascii", errors="replace")
                         v = m.group(2).decode("ascii", errors="replace")
+                        # Filter UI label self-assignments (e.g. WPA_PSK: "WPA-PSK") and dummy placeholders
+                        if (
+                            k.lower().replace("_", "-") == v.lower().replace("_", "-")
+                            or v.lower() in _CRED_PLACEHOLDER_VALS
+                        ):
+                            continue
                         hardcoded_creds.append(
                             {
                                 "path": rel_slash,
@@ -346,27 +368,29 @@ def run_security_triage_on_dir(
                             }
                         )
 
-            # 3. Web Route -> Sink Mapper
+            # 3. Web Route -> Sink Mapper (only flag command-exec sinks on server-side handlers)
             in_web = any(rel == w or rel.startswith(w + "/") for w in _WEB_ROOT_CANDIDATES)
-            if in_web and (Path(fname).suffix.lower() in _WEB_EXTS or "cgi" in rel.lower()):
-                is_elf = data[:4] == ELF_MAGIC
+            ext = Path(fname).suffix.lower()
+            if in_web and (ext in _WEB_EXTS or "cgi" in rel.lower()):
+                is_server_side = is_elf_file or ext in _SERVER_SIDE_WEB_EXTS or "cgi" in rel.lower()
                 sinks: list[str] = []
-                if is_elf:
+                if is_elf_file:
                     sinks = [
                         s.decode("ascii")
                         for s in _DANGEROUS_C_SINKS
                         if (b"\x00" + s + b"\x00") in data
                     ]
-                else:
+                elif is_server_side:
                     txt = data.decode("utf-8", errors="replace")
                     sinks = sorted(set(_SCRIPT_SINK_RE.findall(txt)))
                 web_routes.append(
                     {
                         "route_file": rel_slash,
-                        "handler_type": "ELF_CGI" if is_elf else Path(fname).suffix.lower().lstrip(".") or "script",
+                        "handler_type": "ELF_CGI" if is_elf_file else ext.lstrip(".") or "script",
+                        "server_side": is_server_side,
                         "dangerous_sinks": sinks,
                         "risk": "HIGH" if sinks else "INFO",
-                        "evidence_status": EvidenceStatus.OBSERVED.value if is_elf else EvidenceStatus.HEURISTIC.value,
+                        "evidence_status": EvidenceStatus.OBSERVED.value if is_elf_file else EvidenceStatus.HEURISTIC.value,
                     }
                 )
 
