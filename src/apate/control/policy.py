@@ -89,15 +89,22 @@ class PolicyEngine:
         if tier == IsolationTier.TIER_S3_PROHIBITED:
             raise PolicyViolationError("Tier S3 direct host execution is strictly prohibited")
 
-        # Mandatory Tier S1 operations (zero casual override allowed)
+        # Mandatory Tier S1 operations (zero casual override allowed for UNTRUSTED)
         if operation in {"untrusted_capsule_inspect", "dynamic_full_system", "dynamic_privileged"}:
             if tier != IsolationTier.TIER_S1_KVM_VM:
                 raise PolicyViolationError(
                     f"Operation '{operation}' strictly requires TIER_S1_KVM_VM (got {tier.value})"
                 )
             if not self.kvm_available:
-                raise PolicyViolationError(
-                    f"Operation '{operation}' blocked: /dev/kvm is unavailable on this host"
+                if operation == "untrusted_capsule_inspect" or risk == InputRisk.UNTRUSTED:
+                    raise PolicyViolationError(
+                        f"Operation '{operation}' blocked: /dev/kvm is unavailable on this host"
+                    )
+                return PolicyDecision(
+                    allowed=True,
+                    tier=IsolationTier.TIER_S1_KVM_VM,
+                    stamps=["ISOLATION_DEGRADED"],
+                    reason="Known-benign QEMU TCG execution without host /dev/kvm",
                 )
             return PolicyDecision(allowed=True, tier=IsolationTier.TIER_S1_KVM_VM)
 

@@ -84,35 +84,25 @@ fi
 
 # 2. Set up isolated Python virtual environment & install requirements.txt
 VENV_DIR="${ROOT_DIR}/.venv"
-if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
-  echo "[STEP] Creating local virtual environment at ${VENV_DIR}..."
-  python3 -m venv "${VENV_DIR}" || {
-    echo "[WARN] python3 -m venv unavailable; falling back to user-site pip install."
-    VENV_DIR=""
-  }
+if [[ ! -x "${VENV_DIR}/bin/python" || ! -x "${VENV_DIR}/bin/pip" ]]; then
+  echo "[STEP] Creating/repairing local virtual environment at ${VENV_DIR}..."
+  rm -rf "${VENV_DIR}"
+  if ! python3 -m venv "${VENV_DIR}"; then
+    echo "[ERROR] Failed to create local Python venv (required on Debian/Ubuntu PEP 668 systems)." >&2
+    echo "        Install python3-venv first: sudo apt-get install -y python3-venv python3-full" >&2
+    exit 1
+  fi
 fi
 
-if [[ -n "$VENV_DIR" && -x "${VENV_DIR}/bin/pip" ]]; then
-  echo "[STEP] Installing Python dependencies from requirements.txt into .venv..."
-  "${VENV_DIR}/bin/pip" install --quiet --upgrade pip setuptools wheel
-  if [[ "$WITH_DEV" -eq 1 ]]; then
-    "${VENV_DIR}/bin/pip" install --quiet -r "${ROOT_DIR}/requirements-dev.txt"
-  else
-    "${VENV_DIR}/bin/pip" install --quiet -r "${ROOT_DIR}/requirements.txt"
-  fi
-  "${VENV_DIR}/bin/pip" install --quiet --no-build-isolation --no-deps -e "${ROOT_DIR}"
-  echo "[OK] Installed APATE into ${VENV_DIR} (run via ./apate or ${VENV_DIR}/bin/apate)"
+echo "[STEP] Installing Python dependencies from requirements.txt into .venv..."
+"${VENV_DIR}/bin/pip" install --quiet --upgrade pip setuptools wheel
+if [[ "$WITH_DEV" -eq 1 ]]; then
+  "${VENV_DIR}/bin/pip" install --quiet -r "${ROOT_DIR}/requirements-dev.txt"
 else
-  echo "[STEP] Installing Python dependencies into user environment..."
-  python3 -m pip install --user --quiet setuptools wheel || true
-  if [[ "$WITH_DEV" -eq 1 ]]; then
-    python3 -m pip install --user -r "${ROOT_DIR}/requirements-dev.txt"
-  else
-    python3 -m pip install --user -r "${ROOT_DIR}/requirements.txt"
-  fi
-  python3 -m pip install --user --no-build-isolation --no-deps -e "${ROOT_DIR}"
-  echo "[OK] Installed APATE into user Python environment (run via ./apate)"
+  "${VENV_DIR}/bin/pip" install --quiet -r "${ROOT_DIR}/requirements.txt"
 fi
+"${VENV_DIR}/bin/pip" install --quiet --no-build-isolation --no-deps -e "${ROOT_DIR}"
+echo "[OK] Installed APATE into ${VENV_DIR} (run via ./apate or ${VENV_DIR}/bin/apate)"
 
 # 3. Fetch generic open-source rehosting kernels & static BusyBox helpers (GPL-2.0, kept outside git)
 if [[ "$SKIP_KERNELS" -eq 0 ]]; then
