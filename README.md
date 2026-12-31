@@ -47,7 +47,7 @@ Step 5/5 Report: Verdict=ADEQUATE_WITH_CAVEATS -> reports/router_auto_report.htm
 - **Handles Real Vendor Formats** — Pure-Python unpackers for SquashFS (including TP-Link's non-standard 5-byte LZMA1), NAND UBI, **UBIFS**, **JFFS2**, **CPIO**, nested ZIP/Sercomm containers, and optional user `--decryptor` plugins. Encrypted images are detected and halted cleanly instead of faked.
 - **Built-In Security Triage (`--triage`)** — Audits ELF hardening (`checksec`: NX, PIE, Canary, RELRO, RPATH, dangerous C sinks) ranked by internet-facing binaries first, checks `/etc/passwd` & `/etc/shadow`, flags leaked private keys & hardcoded credentials, maps web routes to command-execution sinks, and exports a **CycloneDX 1.5 SBOM** (with optional offline SQLite `--cve-db` lookup).
 - **Runtime Watchdog (`--watch-sinks`)** — Monitors running web services inside the VM for unexpected child shells, sensitive file access, or blocked outbound socket attempts.
-- **Local Web Bridge + Auto-PCAP (`--expose 80`)** — Reach the emulated web UI safely on `127.0.0.1` over an isolated `virtio-serial` channel (no QEMU SLIRP, no guest internet) while automatically saving a `.pcap` capture.
+- **Local Web Bridge + Proxy Integration + Auto-PCAP (`--expose 18080:80`, `--proxy burp`)** — Reach the emulated web UI on a fixed or ephemeral `127.0.0.1` port over a multi-channel zero-SLIRP `virtio-serial` bridge (no guest internet), route directly through **Burp Suite / Caido / ZAP / mitmproxy**, and automatically save a Wireshark `.pcap` capture.
 - **One-Flag GDB & Instant Snapshots** — `--gdb 1234` opens a localhost QEMU GDB stub and writes a ready-to-use `attach_gdb.gdb` script; `--snapshot` saves a post-boot QCOW2 + QMP snapshot (`apate_ready`) so you can reset back to a running state in milliseconds.
 - **Firmware Version Diffing (`apate diff`)** — Compare an old and new firmware version to spot changed files, modified ELF hardening/sinks, new web endpoints, SBOM upgrades, and behavioral boot differences.
 - **Honest Reports & Shareable Proof Bundles** — Clear HTML + JSON reports with no fake aggregate scores, plus zero-trust RO-Crate capsules (`--export-capsule --verify-script`) that let teammates or vendors verify your findings using their own copy of the firmware (never redistributing copyrighted vendor binaries).
@@ -105,11 +105,12 @@ HTML and JSON reports are saved automatically to `reports/`.
 ./apate triage router.bin
 ./apate triage router.bin --cve-db local_cves.db --redact
 
-# Full analyst stack in one run
+# Full analyst stack in one run (with fixed port bridge + Burp Suite proxy integration)
 ./apate router.bin \
   --triage \
   --watch-sinks \
-  --expose 80 \
+  --expose 18080:80 \
+  --proxy burp \
   --gdb 1234 \
   --snapshot \
   --export-capsule \

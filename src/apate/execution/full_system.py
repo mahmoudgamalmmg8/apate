@@ -32,6 +32,9 @@ from apate.execution.analyst_bridge import (
     LocalPortBridge,
     QmpSnapshotManager,
     build_gdb_attach_bundle,
+    check_local_proxy_reachable,
+    parse_expose_spec,
+    resolve_proxy_url,
 )
 from apate.execution.nvram_sentinel import (
     install_nvram_stubs_and_radar,
@@ -289,9 +292,9 @@ def _prepare_full_system_rootfs(
     port_relay_launch = ""
     if expose_port is not None:
         port_relay_launch = (
-            f"if [ -c /dev/vport0p1 ]; then "
-            f"(while true; do {bb_cmd} nc 127.0.0.1 {int(expose_port)} </dev/vport0p1 >/dev/vport0p1 2>/dev/null; {bb_cmd} sleep 1; done) & "
-            f"fi\n"
+            f"for vp in /dev/vport0p*; do "
+            f"[ -c \"$vp\" ] && (while true; do {bb_cmd} nc 127.0.0.1 {int(expose_port)} <\"$vp\" >\"$vp\" 2>/dev/null; {bb_cmd} sleep 1; done) & "
+            f"done\n"
         )
 
     end_block = (
@@ -430,7 +433,9 @@ def execute_full_system_malta(
     kernels_dir: Path | None = None,
     watch_sinks: bool = False,
     gdb_port: int | None = None,
-    expose_port: int | None = None,
+    expose_port: str | int | None = None,
+    proxy_url: str | None = None,
+    bridge_channels: int = 4,
     snapshot_dir: Path | None = None,
     runtime_dir: Path | None = None,
     verbose_boot: bool = True,
@@ -462,6 +467,14 @@ def execute_full_system_malta(
     bridge_meta: dict[str, Any] | None = None
     pcap_sha: str | None = None
 
+    resolved_proxy: str | None = resolve_proxy_url(proxy_url) if proxy_url else None
+    host_bind_port: int | None = None
+    guest_target_port: int | None = None
+    if expose_port is not None:
+        host_bind_port, guest_target_port = parse_expose_spec(expose_port)
+    elif resolved_proxy is not None:
+        host_bind_port, guest_target_port = 0, 80
+
     with tempfile.TemporaryDirectory(prefix=f"apate-vm-{experiment_id}-") as tmpdir:
         tmp_path = Path(tmpdir)
         root_dir = tmp_path / "rootfs"
@@ -473,7 +486,7 @@ def execute_full_system_malta(
             interactive=interactive,
             nvram_defaults=plan.base_config.get("nvram", {}),
             watch_sinks=watch_sinks,
-            expose_port=expose_port,
+            expose_port=guest_target_port,
         )
         if injected_bb:
             stamps.append("SYNTHESIZED_BUSYBOX_SHELL")
@@ -566,40 +579,67 @@ def execute_full_system_malta(
 
         bridge: LocalPortBridge | None = None
         pcap_file: Path | None = None
-        if expose_port is not None:
-            fwd_sock = tmp_path / "apate_portfwd.sock"
-            cmd.extend(
-                [
-                    "-chardev", f"socket,id=apatefwd,path={fwd_sock},server=on,wait=off",
-                    "-device", "virtio-serial-pci",
-                    "-device", "virtserialport,chardev=apatefwd,name=apate.portfwd",
-                ]
-            )
-            pcap_file = (runtime_dir or tmp_path) / f"{experiment_id}_port{expose_port}.pcap"
+        if guest_target_port is not None and host_bind_port is not None:
+            n_ch = max(1, min(bridge_channels, 8))
+            cmd.extend(["-device", f"virtio-serial-pci,id=apatevs0,max_ports={n_ch + 2}"])
+            fwd_socks: list[Path] = []
+            for ch_i in range(n_ch):
+                fsock = tmp_path / f"fwd{ch_i}.sock"
+                fwd_socks.append(fsock)
+                cmd.extend(
+                    [
+                        "-chardev", f"socket,id=apatefwd{ch_i},path={fsock},server=on,wait=off",
+                        "-device", f"virtserialport,bus=apatevs0.0,chardev=apatefwd{ch_i},name=apate.fwd{ch_i}",
+                    ]
+                )
+            pcap_file = (runtime_dir or tmp_path) / f"{experiment_id}_port{guest_target_port}.pcap"
             bridge = LocalPortBridge(
-                guest_unix_sock=fwd_sock,
-                host_port=0,
-                guest_port=expose_port,
+                guest_unix_sock=fwd_socks,
+                host_port=host_bind_port,
+                guest_port=guest_target_port,
                 pcap_path=pcap_file,
             )
             bound = bridge.start()
+            proxy_reachable = (
+                check_local_proxy_reachable(resolved_proxy) if resolved_proxy else None
+            )
             bridge_meta = {
                 "host_listen": f"127.0.0.1:{bound}",
-                "guest_port": expose_port,
-                "transport": "virtio-serial-zero-slirp",
+                "target_url": f"http://127.0.0.1:{bound}/",
+                "guest_port": guest_target_port,
+                "channels": n_ch,
+                "transport": "multi-virtio-serial-zero-slirp",
                 "pcap_path": str(pcap_file),
+                "proxy_url": resolved_proxy,
+                "proxy_reachable": proxy_reachable,
+                "curl_example": (
+                    f"curl -x {resolved_proxy} http://127.0.0.1:{bound}/"
+                    if resolved_proxy
+                    else f"curl http://127.0.0.1:{bound}/"
+                ),
             }
-            stamps.append(f"LOCAL_PORT_BRIDGE_{bound}_TO_{expose_port}")
+            stamps.append(f"LOCAL_PORT_BRIDGE_{bound}_TO_{guest_target_port}")
+            if resolved_proxy:
+                stamps.append(f"PROXY_INTEGRATION_{resolved_proxy}")
 
         if interactive:
             if gdb_bundle:
                 print(f"  [APATE-GDB] Attach with: {gdb_bundle['attach_command']}", flush=True)
             if bridge_meta:
                 print(
-                    f"  [APATE-BRIDGE] Local port bridge active on {bridge_meta['host_listen']} "
-                    f"-> guest:{bridge_meta['guest_port']} (PCAP: {bridge_meta['pcap_path']})",
+                    f"  [APATE-BRIDGE] Zero-SLIRP {bridge_meta['channels']}-channel bridge on "
+                    f"{bridge_meta['host_listen']} -> guest:{bridge_meta['guest_port']} "
+                    f"(PCAP: {bridge_meta['pcap_path']})",
                     flush=True,
                 )
+                if bridge_meta.get("proxy_url"):
+                    pstate = "LISTENING" if bridge_meta.get("proxy_reachable") else "NOT_DETECTED"
+                    print(
+                        f"  [APATE-PROXY] Target: {bridge_meta['target_url']} | "
+                        f"Proxy: {bridge_meta['proxy_url']} ({pstate}) | "
+                        f"Test: {bridge_meta['curl_example']}",
+                        flush=True,
+                    )
             milestones.extend(
                 [
                     Milestone.M1_CPU_EXEC,

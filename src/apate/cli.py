@@ -395,7 +395,8 @@ def worker_build(worker_name: str) -> None:
 @click.option("--shell", "open_shell", is_flag=True, default=False, help="Launch live emulated BusyBox shell if boot succeeds.")
 @click.option("--triage", "run_triage", is_flag=True, default=False, help="Run static Security Analyst Triage (checksec, creds, routes, CycloneDX SBOM).")
 @click.option("--watch-sinks", is_flag=True, default=False, help="Enable in-VM Runtime Security Sentinel (watches child exec, sensitive files, outbound sockets).")
-@click.option("--expose", "expose_port", type=int, default=None, help="Open zero-SLIRP 127.0.0.1 host->guest port bridge + auto-PCAP (e.g. --expose 80).")
+@click.option("--expose", "expose_port", type=str, default=None, help="Zero-SLIRP 127.0.0.1 port bridge + PCAP: PORT or HOST:GUEST (e.g. --expose 80 or --expose 18080:80).")
+@click.option("--proxy", "proxy_spec", type=str, default=None, help="Local security proxy preset or URL (burp, caido, zap, mitmproxy, or http://127.0.0.1:8080). Auto-enables --expose 80.")
 @click.option("--gdb", "gdb_port", type=int, default=None, help="Enable localhost-only QEMU GDB stub on 127.0.0.1:<port> and emit attach_gdb.gdb.")
 @click.option("--snapshot", "save_snapshot", is_flag=True, default=False, help="Save post-boot QCOW2 + QMP snapshot (`apate_ready`) for instant reset.")
 @click.option("--decryptor", "decryptor_plugins", multiple=True, type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Optional user-supplied vendor decryptor plugin (.py).")
@@ -424,7 +425,8 @@ def auto(
     open_shell: bool,
     run_triage: bool,
     watch_sinks: bool,
-    expose_port: int | None,
+    expose_port: str | None,
+    proxy_spec: str | None,
     gdb_port: int | None,
     save_snapshot: bool,
     decryptor_plugins: tuple[Path, ...],
@@ -627,6 +629,7 @@ def auto(
             watch_sinks=watch_sinks,
             gdb_port=gdb_port,
             expose_port=expose_port,
+            proxy_url=proxy_spec,
             snapshot_dir=snap_dir,
             runtime_dir=exp_rt,
             verbose_boot=not quiet_boot,
@@ -660,11 +663,18 @@ def auto(
             if ev0.get("gdb_bundle"):
                 console.print(f"  [cyan]GDB Attach:[/cyan] {ev0['gdb_bundle']['attach_command']}")
             if ev0.get("port_bridge"):
+                pb = ev0["port_bridge"]
                 console.print(
-                    f"  [cyan]Zero-SLIRP Port Bridge:[/cyan] {ev0['port_bridge']['host_listen']} "
-                    f"-> guest:{ev0['port_bridge']['guest_port']} "
-                    f"(PCAP={ev0['port_bridge'].get('pcap_path')})"
+                    f"  [cyan]Zero-SLIRP Port Bridge ({pb.get('channels', 1)}ch):[/cyan] "
+                    f"{pb['host_listen']} -> guest:{pb['guest_port']} "
+                    f"(PCAP={pb.get('pcap_path')})"
                 )
+                if pb.get("proxy_url"):
+                    pstate = "LISTENING" if pb.get("proxy_reachable") else "NOT_DETECTED"
+                    console.print(
+                        f"  [cyan]Security Proxy:[/cyan] {pb['proxy_url']} ({pstate}) | "
+                        f"Test: [bold]{pb.get('curl_example')}[/bold]"
+                    )
             if ev0.get("snapshot"):
                 console.print(f"  [cyan]VM Snapshot:[/cyan] {ev0['snapshot']}")
 

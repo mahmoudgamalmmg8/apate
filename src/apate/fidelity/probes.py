@@ -48,6 +48,7 @@ class SecurityProbeRunner:
         attempt: ExecutionAttempt,
         live_base_url: str | None = None,
         simulated_behavior: dict[str, Any] | None = None,
+        proxy_url: str | None = None,
     ) -> list[SecurityProbeResult]:
         """Run all objective-linked declarative probes and return structured results."""
         objective = plan.scope.research_objective
@@ -60,7 +61,7 @@ class SecurityProbeRunner:
             for probe_def in suite.get("probes", []):
                 if live_base_url:
                     res = self._run_live_probe(
-                        probe_def, objective.category, live_base_url, touched_mocks
+                        probe_def, objective.category, live_base_url, touched_mocks, proxy_url=proxy_url
                     )
                 else:
                     res = self._run_deterministic_probe(
@@ -79,13 +80,22 @@ class SecurityProbeRunner:
         category: ObjectiveCategory,
         base_url: str,
         touched_mocks: list[str],
+        proxy_url: str | None = None,
     ) -> SecurityProbeResult:
         """Execute HTTP or TCP probe steps against a host-forwarded 127.0.0.1 target."""
         steps_out: list[dict[str, Any]] = []
         assertions_out: list[dict[str, Any]] = []
         outcome = ProbeOutcome.PASS
 
-        with httpx.Client(base_url=base_url, timeout=5.0, follow_redirects=False) as client:
+        client_kwargs: dict[str, Any] = {
+            "base_url": base_url,
+            "timeout": 5.0,
+            "follow_redirects": False,
+        }
+        if proxy_url:
+            client_kwargs["proxy"] = proxy_url
+
+        with httpx.Client(**client_kwargs) as client:
             for step in probe_def.get("steps", []):
                 method = step.get("method", "GET").upper()
                 if method == "TCP_CONNECT":

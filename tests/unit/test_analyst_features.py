@@ -19,7 +19,19 @@ from apate.capsules.manager import CapsuleManager, CapsuleSecurityError
 from apate.control.policy import PolicyEngine
 from apate.evidence.cas import CASStore
 from apate.evidence.db import ApateDatabase
-from apate.execution.analyst_bridge import LocalPortBridge, PcapWriter, build_gdb_attach_bundle
+from apate.execution.analyst_bridge import (
+    APMX_CLOSE,
+    APMX_DATA,
+    APMX_OPEN,
+    LocalPortBridge,
+    MultiplexedPortBridge,
+    PcapWriter,
+    build_gdb_attach_bundle,
+    encode_apmx_frame,
+    parse_expose_spec,
+    read_apmx_frame,
+    resolve_proxy_url,
+)
 from apate.execution.nvram_sentinel import (
     install_nvram_stubs_and_radar,
     install_runtime_sentinel,
@@ -263,6 +275,144 @@ class TestSecurityAnalystFeatures(unittest.TestCase):
 
             replay = mgr.prepare_replay(out_cap, local_firmware_path=fw)
             self.assertEqual(replay["verification_oracle"]["original_filename"], "verify_ok.py")
+
+    def test_fixed_expose_spec_proxy_guardrails_and_20_concurrent_mux_streams(self) -> None:
+        # 1. Fixed HOST:GUEST expose spec parsing
+        self.assertEqual(parse_expose_spec("80"), (0, 80))
+        self.assertEqual(parse_expose_spec("18080:80"), (18080, 80))
+        with self.assertRaises(ValueError):
+            parse_expose_spec("70000:80")
+        with self.assertRaises(ValueError):
+            parse_expose_spec("1:2:3")
+
+        # 2. Localhost-only proxy resolver presets + external proxy rejection
+        self.assertEqual(resolve_proxy_url("burp"), "http://127.0.0.1:8080")
+        self.assertEqual(resolve_proxy_url("caido"), "http://127.0.0.1:8080")
+        self.assertEqual(resolve_proxy_url("http://127.0.0.1:8888"), "http://127.0.0.1:8888")
+        with self.assertRaises(ValueError):
+            resolve_proxy_url("http://evil.example.com:8080")
+
+        # 3. 20 concurrent parallel TCP streams over ONE APMX MultiplexedPortBridge Unix socket
+        with tempfile.TemporaryDirectory() as td:
+            unix_sock = Path(td) / "apmx.sock"
+            pcap_path = Path(td) / "mux.pcap"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(unix_sock))
+            srv.listen(1)
+
+            def _guest_mux_peer() -> None:
+                conn, _ = srv.accept()
+                conn.settimeout(3.0)
+                lock = threading.Lock()
+                try:
+                    while True:
+                        frame = read_apmx_frame(conn)
+                        if frame is None:
+                            break
+                        mtype, sid, payload = frame
+                        if mtype == APMX_DATA:
+                            resp = b"HTTP/1.0 200 OK\r\n\r\nECHO:" + payload
+                            with lock:
+                                conn.sendall(encode_apmx_frame(APMX_DATA, sid, resp))
+                                conn.sendall(encode_apmx_frame(APMX_CLOSE, sid))
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+
+            peer_t = threading.Thread(target=_guest_mux_peer, daemon=True)
+            peer_t.start()
+
+            mux = MultiplexedPortBridge(unix_sock, host_port=0, guest_port=80, pcap_path=pcap_path)
+            port = mux.start()
+            results: dict[int, bytes] = {}
+            errors: list[Exception] = []
+
+            def _client_worker(idx: int) -> None:
+                try:
+                    tag = f"REQ_{idx:02d}".encode()
+                    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as cli:
+                        cli.settimeout(5.0)
+                        cli.sendall(tag)
+                        chunks = bytearray()
+                        while True:
+                            d = cli.recv(4096)
+                            if not d:
+                                break
+                            chunks.extend(d)
+                        results[idx] = bytes(chunks)
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_client_worker, args=(i,)) for i in range(20)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=8.0)
+
+            pkts = mux.stop()
+            srv.close()
+
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 20)
+            for i in range(20):
+                self.assertIn(f"ECHO:REQ_{i:02d}".encode(), results[i])
+            self.assertEqual(pkts, 40)
+            self.assertTrue(pcap_path.read_bytes().startswith(struct.pack("<I", 0xA1B2C3D4)))
+
+        # 4. Multi-channel LocalPortBridge pool (4 Unix sockets, 8 concurrent clients)
+        with tempfile.TemporaryDirectory() as td:
+            socks: list[Path] = []
+            servers: list[socket.socket] = []
+            stop_ev = threading.Event()
+            for i in range(4):
+                sp = Path(td) / f"ch{i}.sock"
+                socks.append(sp)
+                sv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sv.bind(str(sp))
+                sv.listen(4)
+                sv.settimeout(0.2)
+                servers.append(sv)
+
+                def _serve_ch(s: socket.socket) -> None:
+                    while not stop_ev.is_set():
+                        try:
+                            c, _ = s.accept()
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            break
+                        with c:
+                            data = c.recv(1024)
+                            if data:
+                                c.sendall(b"POOL_OK:" + data)
+
+                threading.Thread(target=_serve_ch, args=(sv,), daemon=True).start()
+
+            pcap2 = Path(td) / "pool.pcap"
+            bridge = LocalPortBridge(socks, host_port=0, guest_port=80, pcap_path=pcap2)
+            p2 = bridge.start()
+            pool_res: dict[int, bytes] = {}
+
+            def _pool_cli(idx: int) -> None:
+                with socket.create_connection(("127.0.0.1", p2), timeout=5.0) as cli:
+                    cli.sendall(f"P{idx}".encode())
+                    pool_res[idx] = cli.recv(1024)
+
+            pts = [threading.Thread(target=_pool_cli, args=(i,)) for i in range(8)]
+            for t in pts:
+                t.start()
+            for t in pts:
+                t.join(timeout=8.0)
+            stop_ev.set()
+            pkts2 = bridge.stop()
+            for sv in servers:
+                sv.close()
+
+            self.assertEqual(len(pool_res), 8)
+            for i in range(8):
+                self.assertEqual(pool_res[i], f"POOL_OK:P{i}".encode())
+            self.assertEqual(pkts2, 16)
 
 
 if __name__ == "__main__":
