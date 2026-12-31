@@ -433,6 +433,7 @@ def execute_full_system_malta(
     expose_port: int | None = None,
     snapshot_dir: Path | None = None,
     runtime_dir: Path | None = None,
+    verbose_boot: bool = True,
 ) -> ExecutionAttempt:
     """Boot real QEMU full-system Linux VM (MIPS Malta / ARM32 virt / ARM64 virt) with firmware rootfs."""
     t0 = time.monotonic()
@@ -501,10 +502,11 @@ def execute_full_system_malta(
                 if qmp_sock.exists():
                     qmp_sock.unlink()
 
+        klog = 7 if verbose_boot else 4
         if assets["machine"] == "virt":
             append_str = (
                 f"root={assets['root_dev']} rootfstype=ext2 rw rootwait "
-                f"console={assets['console']} init=/.apate_init loglevel=4 panic=1"
+                f"console={assets['console']} earlycon init=/.apate_init loglevel={klog} panic=1"
             )
             cmd = [
                 str(assets["qemu"]),
@@ -528,7 +530,7 @@ def execute_full_system_malta(
         else:
             append_str = (
                 f"root={assets['root_dev']} rootfstype=ext2 rw "
-                f"console={assets['console']} init=/.apate_init nokaslr firmadyne.syscall=0 loglevel=4 panic=1"
+                f"console={assets['console']} init=/.apate_init nokaslr firmadyne.syscall=0 loglevel={klog} panic=1"
             )
             cmd = [
                 str(assets["qemu"]),

@@ -400,6 +400,7 @@ def worker_build(worker_name: str) -> None:
 @click.option("--snapshot", "save_snapshot", is_flag=True, default=False, help="Save post-boot QCOW2 + QMP snapshot (`apate_ready`) for instant reset.")
 @click.option("--decryptor", "decryptor_plugins", multiple=True, type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Optional user-supplied vendor decryptor plugin (.py).")
 @click.option("--verify-script", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Attach SHA-256-pinned verification script when exporting capsule.")
+@click.option("--quiet-boot", is_flag=True, default=False, help="Hide Linux INFO kernel boot lines (loglevel=4 instead of full loglevel=7).")
 @click.option(
     "--ai-mode",
     type=click.Choice([m.value for m in AIMode], case_sensitive=False),
@@ -428,6 +429,7 @@ def auto(
     save_snapshot: bool,
     decryptor_plugins: tuple[Path, ...],
     verify_script: Path | None,
+    quiet_boot: bool,
     ai_mode: str,
 ) -> None:
     """Automatic end-to-end firmware analysis, configuration, live emulation & reporting.
@@ -627,6 +629,7 @@ def auto(
             expose_port=expose_port,
             snapshot_dir=snap_dir,
             runtime_dir=exp_rt,
+            verbose_boot=not quiet_boot,
         )
         engine = AdaptiveRecoveryEngine(load_failure_signatures(), load_transformations(), max_retries=0)
         matches = engine.match_signatures(fs_att)
