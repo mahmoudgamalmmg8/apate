@@ -45,7 +45,7 @@ Step 5/5 Report: Verdict=ADEQUATE_WITH_CAVEATS -> reports/router_auto_report.htm
 - **One-Command Auto Mode** — Pass any `.bin`, `.zip`, `.img`, `.trx`, `.tgz`, or `.tar.gz` firmware directly to `./apate <file>`.
 - **Real Full-System Emulation** — Boots embedded Linux firmwares across **MIPS32BE, MIPS32LE, ARM32, and ARM64 (`aarch64`)**, launches detected web servers (`uhttpd`, `httpd`, `lighttpd`, `mini_httpd`, `boa`, `goahead`), and drops you into an interactive root shell (`--shell`) that exits cleanly with `exit` or `Ctrl-D`.
 - **Handles Real Vendor Formats** — Pure-Python unpackers for SquashFS (including TP-Link's non-standard 5-byte LZMA1), NAND UBI, **UBIFS**, **JFFS2**, **CPIO**, nested ZIP/Sercomm containers, and optional user `--decryptor` plugins. Encrypted images are detected and halted cleanly instead of faked.
-- **Built-In Security Triage (`--triage`)** — Audits ELF hardening (`checksec`: NX, PIE, Canary, RELRO, RPATH, dangerous C sinks) ranked by internet-facing binaries first, checks `/etc/passwd` & `/etc/shadow`, flags leaked private keys & hardcoded credentials, maps web routes to command-execution sinks, and exports a **CycloneDX 1.5 SBOM** (with optional offline SQLite `--cve-db` lookup).
+- **Built-In Security Triage (`--triage`) & Dynamic Reachability-Aware CVE Analysis (`--dynamic-cve`)** — Audits ELF hardening (`checksec`: NX, PIE, Canary, RELRO, RPATH, dangerous C sinks) ranked by internet-facing binaries first, checks `/etc/passwd` & `/etc/shadow`, flags leaked private keys & hardcoded credentials, maps web routes to command-execution sinks, exports a **CycloneDX 1.5 SBOM**, and correlates offline CVE candidates (synced locally from **Debian Security Tracker + CISA KEV** via `./apate cve sync`) against live in-VM `/proc` PIDs, listening ports, and loaded `.so` libraries to separate actively exposed CVEs from dormant files on disk.
 - **Runtime Watchdog (`--watch-sinks`)** — Monitors running web services inside the VM for unexpected child shells, sensitive file access, or blocked outbound socket attempts.
 - **Local Web Bridge + Proxy Integration + Auto-PCAP (`--expose 18080:80`, `--proxy burp`)** — Reach the emulated web UI on a fixed or ephemeral `127.0.0.1` port over a multi-channel zero-SLIRP `virtio-serial` bridge (no guest internet), route directly through **Burp Suite / Caido / ZAP / mitmproxy**, and automatically save a Wireshark `.pcap` capture.
 - **One-Flag GDB & Instant Snapshots** — `--gdb 1234` opens a localhost QEMU GDB stub and writes a ready-to-use `attach_gdb.gdb` script; `--snapshot` saves a post-boot QCOW2 + QMP snapshot (`apate_ready`) so you can reset back to a running state in milliseconds.
@@ -101,9 +101,14 @@ HTML and JSON reports are saved automatically to `reports/`.
 # Boot a firmware and drop into a live interactive shell inside the VM
 ./apate router.bin --shell
 
+# Sync the local offline CVE DB (Debian Security Tracker + CISA KEV) once, then run Dynamic CVE Analysis
+./apate cve sync
+./apate cve info
+./apate router.bin --dynamic-cve
+
 # Run static security triage (checksec, secrets, web routes, CycloneDX SBOM)
 ./apate triage router.bin
-./apate triage router.bin --cve-db local_cves.db --redact
+./apate triage router.bin --cve-db ~/.local/share/apate/cve_db.sqlite3 --redact
 
 # Full analyst stack in one run (with fixed port bridge + Burp Suite proxy integration)
 ./apate router.bin \

@@ -17,4 +17,5 @@ workers/kernels/busybox.*
 firmwares/
 *.qcow2
 *.pcap
+*.sqlite3
 apate_master_project_specification_and_implementation_blueprint.md

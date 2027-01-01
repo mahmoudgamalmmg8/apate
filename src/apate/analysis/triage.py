@@ -61,15 +61,34 @@ _WEB_EXTS = _SERVER_SIDE_WEB_EXTS | {".htm", ".html", ".js"}
 _VERSION_PATTERNS: list[tuple[str, re.Pattern[bytes]]] = [
     ("busybox", re.compile(rb"BusyBox v([0-9]+\.[0-9]+(?:\.[0-9]+)?)")),
     ("openssl", re.compile(rb"OpenSSL ([0-9]+\.[0-9]+\.[0-9]+[a-z]?)")),
+    ("wolfssl", re.compile(rb"wolfSSL[/ ]([0-9]+\.[0-9]+\.[0-9]+)")),
+    ("mbedtls", re.compile(rb"mbed TLS ([0-9]+\.[0-9]+\.[0-9]+)")),
     ("dropbear", re.compile(rb"dropbear_([0-9]{4}\.[0-9]+)")),
     ("dnsmasq", re.compile(rb"dnsmasq-([0-9]+\.[0-9]+(?:\.[0-9]+)?)")),
+    ("hostapd", re.compile(rb"hostapd v([0-9]+\.[0-9]+(?:\.[0-9]+)?)")),
+    ("miniupnpd", re.compile(rb"MiniUPnPd/([0-9]+\.[0-9]+(?:\.[0-9]+)?)")),
+    ("openvpn", re.compile(rb"OpenVPN ([0-9]+\.[0-9]+\.[0-9]+)")),
+    ("nginx", re.compile(rb"nginx/([0-9]+\.[0-9]+\.[0-9]+)")),
     ("lighttpd", re.compile(rb"lighttpd/([0-9]+\.[0-9]+\.[0-9]+)")),
     ("mini_httpd", re.compile(rb"mini_httpd/([0-9]+\.[0-9]+[a-z]?)")),
     ("curl", re.compile(rb"libcurl/([0-9]+\.[0-9]+\.[0-9]+)")),
     ("lua", re.compile(rb"Lua ([0-9]+\.[0-9]+(?:\.[0-9]+)?)")),
     ("sqlite", re.compile(rb"SQLite ([0-9]+\.[0-9]+\.[0-9]+)")),
+    ("libxml2", re.compile(rb"libxml2(?:\.so\.|[/ ])([0-9]+\.[0-9]+\.[0-9]+)")),
+    ("zlib", re.compile(rb"(?:inflate|deflate) ([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?) Copyright")),
+    ("expat", re.compile(rb"expat_([0-9]+\.[0-9]+\.[0-9]+)")),
+    ("openssh", re.compile(rb"OpenSSH_([0-9]+\.[0-9]+(?:p[0-9]+)?)")),
+    ("mosquitto", re.compile(rb"mosquitto version ([0-9]+\.[0-9]+\.[0-9]+)")),
+    ("vsftpd", re.compile(rb"vsFTPd ([0-9]+\.[0-9]+\.[0-9]+)")),
+    ("samba", re.compile(rb"Samba ([0-9]+\.[0-9]+\.[0-9]+)")),
+    ("glibc", re.compile(rb"GNU C Library .*? release version ([0-9]+\.[0-9]+)")),
     ("musl", re.compile(rb"musl libc \(([a-z0-9_-]+)\)")),
     ("uclibc", re.compile(rb"ld-uClibc-([0-9]+\.[0-9]+\.[0-9]+)")),
+]
+
+_SO_FILENAME_VERSION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("libxml2", re.compile(r"^libxml2\.so\.([0-9]+\.[0-9]+\.[0-9]+)$")),
+    ("zlib", re.compile(r"^libz\.so\.([0-9]+\.[0-9]+\.[0-9]+)$")),
 ]
 
 
@@ -250,38 +269,10 @@ def _parse_passwd_shadow(root_dir: Path, redact_hashes: bool = False) -> list[di
 
 
 def _query_offline_cve_db(cve_db: Path | None, components: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Optionally match fingerprinted SBOM components against a local offline SQLite CVE DB.
+    """Match fingerprinted SBOM components against a local offline SQLite CVE DB."""
+    from apate.analysis.cve_db import match_sbom_against_cve_db
 
-    Expected table: cves(cve_id TEXT, product TEXT, version_prefix TEXT, severity TEXT, summary TEXT)
-    """
-    if cve_db is None or not cve_db.is_file():
-        return []
-    hits: list[dict[str, Any]] = []
-    try:
-        conn = sqlite3.connect(str(cve_db))
-        cur = conn.cursor()
-        for comp in components:
-            prod = comp["name"].lower()
-            ver = comp["version"]
-            rows = cur.execute(
-                "SELECT cve_id, severity, summary FROM cves WHERE lower(product)=? AND ? LIKE version_prefix || '%'",
-                (prod, ver),
-            ).fetchall()
-            for cve_id, sev, summary in rows:
-                hits.append(
-                    {
-                        "cve_id": cve_id,
-                        "component": prod,
-                        "version": ver,
-                        "severity": sev,
-                        "summary": summary,
-                        "evidence_status": EvidenceStatus.HEURISTIC.value,
-                    }
-                )
-        conn.close()
-    except sqlite3.Error:
-        return []
-    return hits
+    return match_sbom_against_cve_db(cve_db, components)
 
 
 def run_security_triage_on_dir(
@@ -394,7 +385,7 @@ def run_security_triage_on_dir(
                     }
                 )
 
-            # 4. SBOM Version Fingerprinting
+            # 4. SBOM Version Fingerprinting (binary version strings + versioned .so filenames)
             for prod, pat in _VERSION_PATTERNS:
                 m = pat.search(data)
                 if m:
@@ -402,7 +393,21 @@ def run_security_triage_on_dir(
                     key = (prod, ver)
                     if key not in sbom_seen:
                         sbom_seen[key] = {
-                            "type": "library" if prod in {"openssl", "musl", "uclibc", "curl", "sqlite"} else "application",
+                            "type": "library" if prod in {"openssl", "wolfssl", "mbedtls", "libxml2", "zlib", "musl", "uclibc", "curl", "sqlite"} else "application",
+                            "name": prod,
+                            "version": ver,
+                            "purl": f"pkg:generic/{prod}@{ver}",
+                            "evidence_path": rel_slash,
+                            "evidence_status": EvidenceStatus.OBSERVED.value,
+                        }
+            for prod, fpat in _SO_FILENAME_VERSION_PATTERNS:
+                fm = fpat.match(fname)
+                if fm:
+                    ver = fm.group(1)
+                    key = (prod, ver)
+                    if key not in sbom_seen:
+                        sbom_seen[key] = {
+                            "type": "library",
                             "name": prod,
                             "version": ver,
                             "purl": f"pkg:generic/{prod}@{ver}",

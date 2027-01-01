@@ -155,6 +155,119 @@ def _reconstruct_plan(plan_dict: dict[str, Any]) -> ExecutionPlan:
     )
 
 
+def _print_dynamic_cve_table(
+    dcve_rep: dict[str, Any],
+    report_html_path: Path | None = None,
+    limit: int = 20,
+) -> None:
+    """Render a color-coded terminal table of Dynamic CVE reachability findings."""
+    cves = dcve_rep.get("cves", [])
+    rt = dcve_rep.get("runtime_inventory", {})
+    sockets = rt.get("listening_sockets", [])
+    if sockets:
+        svc_str = ", ".join(
+            f"{s['proto'].upper()}:{s['port']} ({s['exe']})" for s in sockets[:8]
+        )
+        console.print(f"  [cyan]Live Listening Services:[/cyan] {svc_str}")
+
+    bv = dcve_rep.get("bridge_verification") or {}
+    if bv:
+        if bv.get("reachable"):
+            proxy_note = f" via {bv['via_proxy']}" if bv.get("via_proxy") else ""
+            console.print(
+                f"  [green]Live Local Bridge Verification ({bv.get('target_url')}{proxy_note}):[/green] "
+                f"HTTP {bv.get('http_status')} | {bv.get('body_bytes')} B | "
+                f"{bv.get('latency_ms')} ms | Server={bv.get('server_header') or 'none'} | "
+                f"Level-2 probes={bv.get('probes_evaluated', 0)}"
+            )
+        else:
+            console.print(
+                f"  [yellow]Live Local Bridge Verification ({bv.get('target_url')}):[/yellow] "
+                f"no HTTP response ({bv.get('error') or 'no HTTP listener on bridged port'})"
+            )
+
+    if not cves:
+        console.print("  [dim]No candidate CVEs matched this firmware's SBOM components.[/dim]")
+        return
+
+    # Print per-component breakdown so one noisy package never hides other components
+    by_comp: dict[tuple[str, str], dict[str, int]] = {}
+    for c in cves:
+        ck = (str(c.get("component", "")), str(c.get("version", "")))
+        st = str(c.get("reachability", "UNKNOWN"))
+        slot = by_comp.setdefault(ck, {"exposed": 0, "local": 0, "dormant": 0, "total": 0})
+        slot["total"] += 1
+        if st in {"VERIFIED_BEHAVIOR", "EXPOSED_NETWORK_SERVICE"}:
+            slot["exposed"] += 1
+        elif st == "RUNNING_LOCAL_ONLY":
+            slot["local"] += 1
+        else:
+            slot["dormant"] += 1
+
+    comp_parts = []
+    for (cname, cver), cnt in sorted(by_comp.items(), key=lambda kv: (-kv[1]["exposed"], -kv[1]["local"], -kv[1]["total"], kv[0])):
+        if cnt["exposed"]:
+            comp_parts.append(f"[red]{cname} {cver}: {cnt['exposed']} exposed[/red]")
+        elif cnt["local"]:
+            comp_parts.append(f"[yellow]{cname} {cver}: {cnt['local']} local[/yellow]")
+        else:
+            comp_parts.append(f"[dim]{cname} {cver}: {cnt['dormant']} dormant[/dim]")
+    console.print("  [cyan]Components Matched:[/cyan] " + " | ".join(comp_parts))
+
+    reach_style = {
+        "VERIFIED_BEHAVIOR": ("bold red", "VERIFIED"),
+        "EXPOSED_NETWORK_SERVICE": ("red", "EXPOSED"),
+        "PROBE_INCONCLUSIVE": ("magenta", "PROBE_?"),
+        "RUNNING_LOCAL_ONLY": ("yellow", "LOCAL"),
+        "LIKELY_BACKPORTED_FIXED": ("green", "FIXED"),
+        "INDETERMINATE_NO_BOOT": ("dim", "NO_BOOT"),
+        "DORMANT_ON_DISK": ("dim", "DORMANT"),
+    }
+    sev_style = {
+        "CRITICAL": "bold red",
+        "HIGH": "red",
+        "MEDIUM": "yellow",
+        "LOW": "dim",
+    }
+
+    shown = cves[:limit]
+    tbl = Table(title=f"Dynamic CVE Reachability ({len(shown)} of {len(cves)} findings)")
+    tbl.add_column("CVE ID", style="bold cyan", no_wrap=True)
+    tbl.add_column("Status", no_wrap=True)
+    tbl.add_column("Sev", no_wrap=True)
+    tbl.add_column("Component", no_wrap=True)
+    tbl.add_column("Port / Daemon")
+    tbl.add_column("Summary")
+
+    for c in shown:
+        cid = c["cve_id"] + (" [bold red][KEV][/bold red]" if c.get("in_kev") else "")
+        reach = c.get("reachability", "UNKNOWN")
+        r_sty, r_lbl = reach_style.get(reach, ("white", reach))
+        sev = c.get("severity", "MEDIUM")
+        s_sty = sev_style.get(sev, "white")
+        comp = f"{c.get('component', '')} {c.get('version', '')}".strip()
+        ports = ",".join(str(p) for p in c.get("exposed_ports", [])[:3])
+        daemon_name = Path(c["owning_services"][0]).name if c.get("owning_services") else ""
+        target_col = f"{ports} ({daemon_name})" if ports and daemon_name else (ports or daemon_name or "-")
+        summary = str(c.get("summary") or "").strip().replace("\n", " ")
+        if len(summary) > 72:
+            summary = summary[:69] + "..."
+        tbl.add_row(
+            cid,
+            f"[{r_sty}]{r_lbl}[/{r_sty}]",
+            f"[{s_sty}]{sev}[/{s_sty}]",
+            comp,
+            target_col,
+            summary or "-",
+        )
+
+    console.print(tbl)
+    if len(cves) > limit and report_html_path is not None:
+        console.print(
+            f"  [dim]... and {len(cves) - limit} more CVEs in {report_html_path}[/dim]"
+        )
+
+
 class ApateGroup(click.Group):
     """Click group that routes `./apate <firmware_file> [options]` directly to `auto`."""
 
@@ -394,6 +507,9 @@ def worker_build(worker_name: str) -> None:
 @click.option("--export-capsule", is_flag=True, default=False, help="Also export & verify RO-Crate capsule.")
 @click.option("--shell", "open_shell", is_flag=True, default=False, help="Launch live emulated BusyBox shell if boot succeeds.")
 @click.option("--triage", "run_triage", is_flag=True, default=False, help="Run static Security Analyst Triage (checksec, creds, routes, CycloneDX SBOM).")
+@click.option("--dynamic-cve", "dynamic_cve", is_flag=True, default=False, help="Run Dynamic Reachability-Aware CVE Analysis (SBOM + local CVE DB + live VM /proc + automatic local bridge verification).")
+@click.option("--cve-db", type=click.Path(path_type=Path), default=None, help="Path to local offline SQLite CVE database (default: ~/.local/share/apate/cve_db.sqlite3).")
+@click.option("--probes-dir", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None, help="Optional directory of safe non-destructive Level 2 YAML CVE probes.")
 @click.option("--watch-sinks", is_flag=True, default=False, help="Enable in-VM Runtime Security Sentinel (watches child exec, sensitive files, outbound sockets).")
 @click.option("--expose", "expose_port", type=str, default=None, help="Zero-SLIRP 127.0.0.1 port bridge + PCAP: PORT or HOST:GUEST (e.g. --expose 80 or --expose 18080:80).")
 @click.option("--proxy", "proxy_spec", type=str, default=None, help="Local security proxy preset or URL (burp, caido, zap, mitmproxy, or http://127.0.0.1:8080). Auto-enables --expose 80.")
@@ -424,6 +540,9 @@ def auto(
     export_capsule: bool,
     open_shell: bool,
     run_triage: bool,
+    dynamic_cve: bool,
+    cve_db: Path | None,
+    probes_dir: Path | None,
     watch_sinks: bool,
     expose_port: str | None,
     proxy_spec: str | None,
@@ -593,6 +712,61 @@ def auto(
     ):
         actx.fsm.transition(exp_id, st, "auto_mode")
 
+    # Pre-compute static triage/SBOM + offline CVE candidates before boot when --dynamic-cve is active
+    # so live Level 2 bridge verification can run automatically while the VM is still alive!
+    triage_res: dict[str, Any] | None = None
+    resolved_cve_db: Path | None = None
+    if run_triage or dynamic_cve:
+        from apate.analysis.cve_db import default_cve_db_path
+
+        if cve_db is not None:
+            resolved_cve_db = cve_db
+        elif default_cve_db_path(actx.paths.data_dir).is_file():
+            resolved_cve_db = default_cve_db_path(actx.paths.data_dir)
+        elif default_cve_db_path().is_file():
+            resolved_cve_db = default_cve_db_path()
+
+    if (run_triage or dynamic_cve) and target_is_mountable_rootfs:
+        from apate.analysis.triage import run_security_triage_on_blob
+
+        primary_blob = next((i.blob_ref for i in scope.execution_closure if i.blob_ref), None)
+        if primary_blob:
+            triage_res = run_security_triage_on_blob(
+                actx.cas.get_verified_path(primary_blob).read_bytes(),
+                pkg.to_dict(),
+                cve_db=resolved_cve_db,
+            )
+
+    live_probe_cb = None
+    if dynamic_cve and not open_shell:
+        from apate.analysis.dynamic_cve import (
+            correlate_dynamic_cves,
+            run_live_bridge_verification,
+        )
+        from apate.execution.analyst_bridge import resolve_proxy_url
+
+        pre_sbom_cves = (triage_res or {}).get("offline_cve_matches", [])
+        eff_proxy_url = resolve_proxy_url(proxy_spec) if proxy_spec else None
+
+        def _live_probe_cb(live_url: str, rt_now: dict[str, Any]) -> dict[str, Any]:
+            pre_corr = correlate_dynamic_cves(
+                package_meta=pkg.to_dict(),
+                sbom_cves=pre_sbom_cves,
+                runtime_inventory=rt_now,
+                milestones=["M4_INIT_RUNNING", "M6_TARGET_SERVICE_ALIVE"],
+            )
+            exposed_now = [
+                c for c in pre_corr.get("cves", []) if c.get("reachability") == "EXPOSED_NETWORK_SERVICE"
+            ]
+            return run_live_bridge_verification(
+                exposed_cves=exposed_now,
+                live_base_url=live_url,
+                proxy_url=eff_proxy_url,
+                probe_dir=probes_dir,
+            )
+
+        live_probe_cb = _live_probe_cb
+
     attempts = []
     probe_results = []
     final_plan = exec_plan
@@ -633,6 +807,8 @@ def auto(
             snapshot_dir=snap_dir,
             runtime_dir=exp_rt,
             verbose_boot=not quiet_boot,
+            collect_runtime_inventory=dynamic_cve,
+            live_probe_callback=live_probe_cb,
         )
         engine = AdaptiveRecoveryEngine(load_failure_signatures(), load_transformations(), max_retries=0)
         matches = engine.match_signatures(fs_att)
@@ -828,25 +1004,69 @@ def auto(
     console.print(f"  HTML Report: [green]{html_path}[/green]")
     console.print(f"  JSON Report: [green]{json_path}[/green]")
 
-    if run_triage and target_is_mountable_rootfs:
-        from apate.analysis.triage import render_triage_html, run_security_triage_on_blob
+    if run_triage and triage_res is not None:
+        from apate.analysis.triage import render_triage_html
 
-        primary_blob = next((i.blob_ref for i in scope.execution_closure if i.blob_ref), None)
-        if primary_blob:
-            triage_res = run_security_triage_on_blob(
-                actx.cas.get_verified_path(primary_blob).read_bytes(),
-                pkg.to_dict(),
-            )
-            t_json = out_dir / f"{safe_stem}_triage.json"
-            t_html = out_dir / f"{safe_stem}_triage.html"
-            t_json.write_text(json.dumps(triage_res, indent=2), encoding="utf-8")
-            t_html.write_text(render_triage_html(triage_res), encoding="utf-8")
-            ts = triage_res["summary"]
+        t_json = out_dir / f"{safe_stem}_triage.json"
+        t_html = out_dir / f"{safe_stem}_triage.html"
+        t_json.write_text(json.dumps(triage_res, indent=2), encoding="utf-8")
+        t_html.write_text(render_triage_html(triage_res), encoding="utf-8")
+        ts = triage_res["summary"]
+        console.print(
+            f"  [cyan]Security Triage:[/cyan] net_bins={ts['network_facing_binaries']} "
+            f"(no_nx={ts['network_binaries_missing_nx']}, no_pie={ts['network_binaries_missing_pie']}) | "
+            f"high_risk_routes={ts['high_risk_web_routes']} | keys={ts['private_keys_found']} | "
+            f"sbom={ts['sbom_components_count']} -> [green]{t_html}[/green]"
+        )
+
+    if dynamic_cve:
+        from apate.analysis.dynamic_cve import correlate_dynamic_cves, render_dynamic_cve_html
+
+        rt_inv: dict[str, Any] = {
+            "collected": False,
+            "processes": [],
+            "listening_sockets": [],
+            "loaded_libs_by_pid": {},
+            "banners": [],
+        }
+        bridge_ver: dict[str, Any] | None = None
+        live_outcomes: dict[str, dict[str, Any]] | None = None
+        if attempts and attempts[0].telemetry_events:
+            ev0_rt = attempts[0].telemetry_events[0]
+            if isinstance(ev0_rt.get("runtime_inventory"), dict):
+                rt_inv = ev0_rt["runtime_inventory"]
+            lb_res = ev0_rt.get("live_bridge_probe_results")
+            if isinstance(lb_res, dict):
+                bridge_ver = lb_res.get("bridge_verification")
+                live_outcomes = lb_res.get("probe_outcomes")
+
+        sbom_cves = (triage_res or {}).get("offline_cve_matches", [])
+        dcve_rep = correlate_dynamic_cves(
+            package_meta=pkg.to_dict(),
+            sbom_cves=sbom_cves,
+            runtime_inventory=rt_inv,
+            milestones=rep.execution_availability.get("milestones_reached", []),
+            probe_outcomes=live_outcomes,
+            bridge_verification=bridge_ver,
+        )
+        dc_json = out_dir / f"{safe_stem}_dynamic_cve.json"
+        dc_html = out_dir / f"{safe_stem}_dynamic_cve.html"
+        dc_json.write_text(json.dumps(dcve_rep, indent=2), encoding="utf-8")
+        dc_html.write_text(render_dynamic_cve_html(dcve_rep), encoding="utf-8")
+        ds = dcve_rep["summary"]
+        console.print(
+            f"  [cyan]Dynamic CVE Analysis:[/cyan] "
+            f"exposed=[bold red]{ds['verified_behavior'] + ds['exposed_network_service']}[/bold red] | "
+            f"local_running=[yellow]{ds['running_local_only']}[/yellow] | "
+            f"dormant_filtered=[dim]{ds['dormant_on_disk']}[/dim] | "
+            f"total_static={ds['static_candidates_total']} | "
+            f"live_ports={ds['listening_ports_observed']} -> [green]{dc_html}[/green]"
+        )
+        _print_dynamic_cve_table(dcve_rep, report_html_path=dc_html)
+        if resolved_cve_db is None or not resolved_cve_db.is_file():
             console.print(
-                f"  [cyan]Security Triage:[/cyan] net_bins={ts['network_facing_binaries']} "
-                f"(no_nx={ts['network_binaries_missing_nx']}, no_pie={ts['network_binaries_missing_pie']}) | "
-                f"high_risk_routes={ts['high_risk_web_routes']} | keys={ts['private_keys_found']} | "
-                f"sbom={ts['sbom_components_count']} -> [green]{t_html}[/green]"
+                "  [yellow]Tip:[/yellow] No local offline CVE DB found yet. "
+                "Run [bold]./apate cve sync[/bold] once to populate Debian Security Tracker + CISA KEV locally."
             )
 
     if export_capsule:
@@ -1768,6 +1988,149 @@ def diff_cmd(
     )
     console.print(f"  HTML Diff Report: [green]{html_path}[/green]")
     console.print(f"  JSON Diff Report: [green]{json_path}[/green]")
+
+
+@main.group()
+def cve() -> None:
+    """Manage local offline SQLite CVE database (sync Debian Tracker + CISA KEV, import, info)."""
+
+
+@cve.command("sync")
+@click.option("--db", "db_path", type=click.Path(path_type=Path), default=None, help="Target SQLite CVE DB path (default: ~/.local/share/apate/cve_db.sqlite3).")
+@click.option("--no-debian", is_flag=True, default=False, help="Skip Debian Security Tracker JSON feed.")
+@click.option("--no-kev", is_flag=True, default=False, help="Skip CISA Known Exploited Vulnerabilities (KEV) feed.")
+@click.option("--all-packages", is_flag=True, default=False, help="Index ALL Debian Security Tracker packages (not only the default embedded Linux set).")
+@click.pass_context
+def cve_sync(
+    ctx: click.Context,
+    db_path: Path | None,
+    no_debian: bool,
+    no_kev: bool,
+    all_packages: bool,
+) -> None:
+    """Sync real public CVE feeds (Debian Security Tracker + CISA KEV) into local offline SQLite DB."""
+    from apate.analysis.cve_db import default_cve_db_path, sync_cve_db
+
+    paths = resolve_workspace(ctx.obj["workspace"])
+    target = db_path or default_cve_db_path(paths.data_dir)
+    console.print(f"[cyan]Syncing offline CVE database to {target}...[/cyan]")
+    try:
+        res = sync_cve_db(
+            target,
+            include_debian=not no_debian,
+            include_kev=not no_kev,
+            all_packages=all_packages,
+        )
+    except Exception as exc:
+        raise click.ClickException(f"Failed to sync CVE feeds: {exc}") from exc
+
+    console.print(
+        f"[green][OK][/green] Synced [bold]{res['total_cves']}[/bold] CVEs across "
+        f"[bold]{res['products_covered']}[/bold] embedded Linux components "
+        f"([red]{res['kev_flagged']} CISA KEV[/red]) -> {res['db_path']}"
+    )
+
+
+@cve.command("import")
+@click.argument("src_file", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--db", "db_path", type=click.Path(path_type=Path), default=None, help="Target SQLite CVE DB path.")
+@click.pass_context
+def cve_import(ctx: click.Context, src_file: Path, db_path: Path | None) -> None:
+    """Import custom local CVE entries from a JSON or CSV file into APATE's offline SQLite DB."""
+    from apate.analysis.cve_db import default_cve_db_path, import_cves_from_file
+
+    paths = resolve_workspace(ctx.obj["workspace"])
+    target = db_path or default_cve_db_path(paths.data_dir)
+    count = import_cves_from_file(target, src_file)
+    console.print(f"[green][OK][/green] Imported [bold]{count}[/bold] CVE records from {src_file.name} -> {target}")
+
+
+@cve.command("info")
+@click.option("--db", "db_path", type=click.Path(path_type=Path), default=None, help="SQLite CVE DB path.")
+@click.pass_context
+def cve_info(ctx: click.Context, db_path: Path | None) -> None:
+    """Show statistics for the local offline SQLite CVE database."""
+    from apate.analysis.cve_db import default_cve_db_path, get_cve_db_info
+
+    paths = resolve_workspace(ctx.obj["workspace"])
+    target = db_path or default_cve_db_path(paths.data_dir)
+    if not target.is_file() and default_cve_db_path().is_file():
+        target = default_cve_db_path()
+    info = get_cve_db_info(target)
+    if not info.get("exists"):
+        console.print(
+            f"[yellow]No local CVE database found at {target}.[/yellow]\n"
+            "Run [bold]./apate cve sync[/bold] to download Debian Security Tracker + CISA KEV locally."
+        )
+        return
+
+    tbl = Table(title=f"APATE Offline CVE Database ({info['db_path']})")
+    tbl.add_column("Product", style="cyan")
+    tbl.add_column("CVE Entries", style="bold")
+    for prod, cnt in info.get("products", {}).items():
+        tbl.add_row(prod, str(cnt))
+    console.print(tbl)
+    console.print(
+        f"Total CVEs: [bold]{info['total_cves']}[/bold] | "
+        f"CISA KEV Flagged: [red]{info['kev_flagged']}[/red] | "
+        f"Size: {info['size_bytes']:,} B | "
+        f"Last Sync: {info.get('meta', {}).get('synced_at', 'custom')}"
+    )
+
+
+@cve.command("probe")
+@click.argument("dynamic_cve_json", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--url", "live_url", required=True, help="Localhost-only VM bridge URL (e.g. http://127.0.0.1:18080).")
+@click.option("--proxy", "proxy_spec", type=str, default=None, help="Optional local security proxy preset or URL (burp, caido, zap, mitmproxy).")
+@click.option("--probes-dir", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None, help="Directory of safe non-destructive YAML CVE probe definitions.")
+def cve_probe(
+    dynamic_cve_json: Path,
+    live_url: str,
+    proxy_spec: str | None,
+    probes_dir: Path | None,
+) -> None:
+    """Run Level 2 safe non-destructive behavioral CVE probes against a local 127.0.0.1 VM bridge."""
+    from urllib.parse import urlparse
+
+    from apate.analysis.dynamic_cve import (
+        correlate_dynamic_cves,
+        render_dynamic_cve_html,
+        run_safe_cve_probes,
+    )
+    from apate.execution.analyst_bridge import resolve_proxy_url
+
+    parsed = urlparse(live_url)
+    if parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        raise click.ClickException(
+            f"Refusing non-loopback target '{live_url}': APATE Level 2 CVE probes are restricted to 127.0.0.1/localhost VM bridges."
+        )
+
+    rep = json.loads(dynamic_cve_json.read_text(encoding="utf-8"))
+    exposed = [c for c in rep.get("cves", []) if c.get("reachability") == "EXPOSED_NETWORK_SERVICE"]
+    proxy_url = resolve_proxy_url(proxy_spec) if proxy_spec else None
+    outcomes = run_safe_cve_probes(
+        exposed_cves=exposed,
+        live_base_url=live_url,
+        proxy_url=proxy_url,
+        probe_dir=probes_dir,
+    )
+    updated = correlate_dynamic_cves(
+        package_meta=rep.get("package", {}),
+        sbom_cves=rep.get("cves", []),
+        runtime_inventory=rep.get("runtime_inventory", {}),
+        milestones=rep.get("milestones_reached", []),
+        probe_outcomes=outcomes,
+    )
+    dynamic_cve_json.write_text(json.dumps(updated, indent=2), encoding="utf-8")
+    html_out = dynamic_cve_json.with_suffix(".html")
+    html_out.write_text(render_dynamic_cve_html(updated), encoding="utf-8")
+    s = updated["summary"]
+    console.print(
+        f"[green][PROBES COMPLETE][/green] Evaluated {len(outcomes)} probe(s) | "
+        f"verified={s['verified_behavior']} | backported_fixed={s['likely_backported_fixed']} | "
+        f"updated -> {html_out}"
+    )
+    _print_dynamic_cve_table(updated, report_html_path=html_out)
 
 
 @main.group()

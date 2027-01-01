@@ -24,9 +24,14 @@ import subprocess
 import tarfile
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from apate.analysis.dynamic_cve import (
+    install_runtime_inventory_collector,
+    parse_runtime_inventory_from_console,
+)
 from apate.evidence.cas import CASStore
 from apate.execution.analyst_bridge import (
     LocalPortBridge,
@@ -230,6 +235,8 @@ def _detect_service_launch_cmd(root_dir: Path) -> tuple[str, str]:
     if _has_bin("usr/sbin/uhttpd"):
         docroot = "/www" if (root_dir / "www").exists() else "/"
         return "/usr/sbin/uhttpd", f"/usr/sbin/uhttpd -f -h {docroot} -p 0.0.0.0:80"
+    if _has_bin("usr/sbin/nginx") and (root_dir / "etc/nginx/nginx.conf").exists():
+        return "/usr/sbin/nginx", "/usr/sbin/nginx -g 'daemon off;'"
     if _has_bin("usr/sbin/lighttpd") and (root_dir / "etc/lighttpd/lighttpd.conf").exists():
         return "/usr/sbin/lighttpd", "/usr/sbin/lighttpd -D -f /etc/lighttpd/lighttpd.conf"
     for cand in ("/usr/bin/httpd", "/usr/sbin/httpd", "/bin/httpd", "/sbin/httpd"):
@@ -252,6 +259,8 @@ def _prepare_full_system_rootfs(
     nvram_defaults: dict[str, Any],
     watch_sinks: bool = False,
     expose_port: int | None = None,
+    collect_runtime_inventory: bool = False,
+    hold_for_probes: bool = False,
 ) -> tuple[bool, list[str], str]:
     """Prepare writable directories, NVRAM stubs, optional sentinel, BusyBox, and /.apate_init."""
     injected_busybox = False
@@ -292,10 +301,30 @@ def _prepare_full_system_rootfs(
     port_relay_launch = ""
     if expose_port is not None:
         port_relay_launch = (
-            f"for vp in /dev/vport0p*; do "
-            f"[ -c \"$vp\" ] && (while true; do {bb_cmd} nc 127.0.0.1 {int(expose_port)} <\"$vp\" >\"$vp\" 2>/dev/null; {bb_cmd} sleep 1; done) & "
+            f"for vp in /sys/class/virtio-ports/vport*; do "
+            f"[ -r \"$vp/dev\" ] || continue; "
+            f"vn=\"${{vp##*/}}\"; mm=$({bb_cmd} cat \"$vp/dev\" 2>/dev/null); "
+            f"[ -n \"$mm\" ] && [ ! -c \"/dev/$vn\" ] && {bb_cmd} mknod \"/dev/$vn\" c \"${{mm%:*}}\" \"${{mm#*:}}\" 2>/dev/null; "
             f"done\n"
+            f"VP_STARTED=0\n"
+            f"for vp in /dev/vport0p*; do "
+            f"[ -c \"$vp\" ] && VP_STARTED=1 && (while true; do ({bb_cmd} nc 127.0.0.1 {int(expose_port)} <&3 >&3 2>/dev/null) 3<>\"$vp\"; {bb_cmd} sleep 1; done) & "
+            f"done\n"
+            f"if [ \"$VP_STARTED\" = \"0\" ] && [ -r /sys/class/tty/ttyS1/dev ]; then "
+            f"mm=$({bb_cmd} cat /sys/class/tty/ttyS1/dev 2>/dev/null); "
+            f"[ -n \"$mm\" ] && [ ! -c /dev/ttyS1 ] && {bb_cmd} mknod /dev/ttyS1 c \"${{mm%:*}}\" \"${{mm#*:}}\" 2>/dev/null; "
+            f"{bb_cmd} stty -F /dev/ttyS1 raw -echo 115200 2>/dev/null || true; "
+            f"(while true; do ({bb_cmd} nc 127.0.0.1 {int(expose_port)} <&3 >&3 2>/dev/null) 3<>/dev/ttyS1; {bb_cmd} sleep 1; done) & "
+            f"fi\n"
         )
+
+    runtime_inventory_run = ""
+    if collect_runtime_inventory:
+        install_runtime_inventory_collector(root_dir, bb_cmd=bb_cmd)
+        runtime_inventory_run = "/.apate/runtime_inventory.sh\n"
+        if hold_for_probes and not interactive:
+            runtime_inventory_run += f"{bb_cmd} sleep 12\n"
+        notes.append("RUNTIME_INVENTORY: collecting live /proc PIDs, listening sockets, and loaded .so libs")
 
     end_block = (
         f"""
@@ -337,7 +366,7 @@ export PATH=/.apate:/bin:/sbin:/usr/bin:/usr/sbin
 [ -c /dev/gpio ] || {bb_cmd} mknod /dev/gpio c 1 5 2>/dev/null
 [ -c /dev/ar7100_flash_chrdev ] || {bb_cmd} mknod /dev/ar7100_flash_chrdev c 1 5 2>/dev/null
 [ -b /dev/mtdblock0 ] || {bb_cmd} mknod /dev/mtdblock0 b 31 0 2>/dev/null
-{sentinel_launch}{port_relay_launch}
+{sentinel_launch}
 
 echo ""
 echo "============================================================"
@@ -352,6 +381,11 @@ echo "[APATE-M5] NETWORK_READY (lo=127.0.0.1 eth0={lan_ip})"
 echo "[APATE-ROOTFS] ls /:"
 {bb_cmd} ls /
 
+if [ -x /sbin/ubusd ]; then
+    /sbin/ubusd >/tmp/apate_ubusd.log 2>&1 &
+    {bb_cmd} sleep 1
+fi
+
 if [ -n "{svc_bin}" ] && [ -x "{svc_bin}" ]; then
     echo "[APATE-SERVICE] Launching: {svc_cmd}"
     {svc_cmd} >/tmp/apate_service.log 2>&1 &
@@ -364,8 +398,10 @@ if [ -n "{svc_bin}" ] && [ -x "{svc_bin}" ]; then
         SVC_ALIVE=$({bb_cmd} pidof {svc_name} 2>/dev/null | {bb_cmd} awk '{{print $1}}' || true)
     fi
     if [ -z "$SVC_ALIVE" ] && [ "{svc_cmd}" != "{svc_bin}" ]; then
+        echo "[APATE-SERVICE] First launch log:"
+        {bb_cmd} cat /tmp/apate_service.log 2>/dev/null | {bb_cmd} head -n 10
         echo "[APATE-SERVICE] Retrying bare binary: {svc_bin}"
-        {svc_bin} >/tmp/apate_service.log 2>&1 &
+        {svc_bin} >>/tmp/apate_service.log 2>&1 &
         HPID=$!
         {bb_cmd} sleep 2
         if {bb_cmd} kill -0 $HPID 2>/dev/null; then
@@ -388,7 +424,7 @@ elif [ -x /usr/sbin/hostapd ]; then
     echo "[APATE-SERVICE] Testing /usr/sbin/hostapd -v ..."
     /usr/sbin/hostapd -v 2>&1 || true
 fi
-{end_block}
+{port_relay_launch}{runtime_inventory_run}{end_block}
 """
     init_path = root_dir / ".apate_init"
     init_path.write_text(init_script, encoding="utf-8")
@@ -439,6 +475,8 @@ def execute_full_system_malta(
     snapshot_dir: Path | None = None,
     runtime_dir: Path | None = None,
     verbose_boot: bool = True,
+    collect_runtime_inventory: bool = False,
+    live_probe_callback: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> ExecutionAttempt:
     """Boot real QEMU full-system Linux VM (MIPS Malta / ARM32 virt / ARM64 virt) with firmware rootfs."""
     t0 = time.monotonic()
@@ -472,7 +510,7 @@ def execute_full_system_malta(
     guest_target_port: int | None = None
     if expose_port is not None:
         host_bind_port, guest_target_port = parse_expose_spec(expose_port)
-    elif resolved_proxy is not None:
+    elif resolved_proxy is not None or (live_probe_callback is not None and not interactive):
         host_bind_port, guest_target_port = 0, 80
 
     with tempfile.TemporaryDirectory(prefix=f"apate-vm-{experiment_id}-") as tmpdir:
@@ -487,6 +525,8 @@ def execute_full_system_malta(
             nvram_defaults=plan.base_config.get("nvram", {}),
             watch_sinks=watch_sinks,
             expose_port=guest_target_port,
+            collect_runtime_inventory=collect_runtime_inventory,
+            hold_for_probes=live_probe_callback is not None,
         )
         if injected_bb:
             stamps.append("SYNTHESIZED_BUSYBOX_SHELL")
@@ -580,18 +620,31 @@ def execute_full_system_malta(
         bridge: LocalPortBridge | None = None
         pcap_file: Path | None = None
         if guest_target_port is not None and host_bind_port is not None:
-            n_ch = max(1, min(bridge_channels, 8))
-            cmd.extend(["-device", f"virtio-serial-pci,id=apatevs0,max_ports={n_ch + 2}"])
             fwd_socks: list[Path] = []
-            for ch_i in range(n_ch):
-                fsock = tmp_path / f"fwd{ch_i}.sock"
+            if assets["machine"] == "virt":
+                n_ch = max(1, min(bridge_channels, 8))
+                cmd.extend(["-device", f"virtio-serial-pci,id=apatevs0,max_ports={n_ch + 2}"])
+                for ch_i in range(n_ch):
+                    fsock = tmp_path / f"fwd{ch_i}.sock"
+                    fwd_socks.append(fsock)
+                    cmd.extend(
+                        [
+                            "-chardev", f"socket,id=apatefwd{ch_i},path={fsock},server=on,wait=off",
+                            "-device", f"virtserialport,bus=apatevs0.0,chardev=apatefwd{ch_i},name=apate.fwd{ch_i}",
+                        ]
+                    )
+                transport_label = "multi-virtio-serial-zero-slirp"
+            else:
+                n_ch = 1
+                fsock = tmp_path / "fwd0.sock"
                 fwd_socks.append(fsock)
                 cmd.extend(
                     [
-                        "-chardev", f"socket,id=apatefwd{ch_i},path={fsock},server=on,wait=off",
-                        "-device", f"virtserialport,bus=apatevs0.0,chardev=apatefwd{ch_i},name=apate.fwd{ch_i}",
+                        "-serial", "stdio",
+                        "-serial", f"unix:{fsock},server=on,wait=off",
                     ]
                 )
+                transport_label = "uart-ttyS1-zero-slirp"
             pcap_file = (runtime_dir or tmp_path) / f"{experiment_id}_port{guest_target_port}.pcap"
             bridge = LocalPortBridge(
                 guest_unix_sock=fwd_socks,
@@ -608,7 +661,7 @@ def execute_full_system_malta(
                 "target_url": f"http://127.0.0.1:{bound}/",
                 "guest_port": guest_target_port,
                 "channels": n_ch,
-                "transport": "multi-virtio-serial-zero-slirp",
+                "transport": transport_label,
                 "pcap_path": str(pcap_file),
                 "proxy_url": resolved_proxy,
                 "proxy_reachable": proxy_reachable,
@@ -675,9 +728,10 @@ def execute_full_system_malta(
             deadline = time.monotonic() + timeout_sec
             pending_buf = b""
             stop_requested = False
+            live_bridge_probe_results: dict[str, Any] | None = None
 
             def _process_line(clean: str) -> None:
-                nonlocal stop_requested, snapshot_meta
+                nonlocal stop_requested, snapshot_meta, live_bridge_probe_results
                 console_lines.append(clean)
                 if stream_console:
                     print(f"  [vm] {clean}", flush=True)
@@ -714,6 +768,22 @@ def execute_full_system_malta(
                             snapshot_meta = {"error": str(exc)}
                 if "[APATE-M7]" in clean and Milestone.M7_OBJECTIVE_PROBED not in milestones:
                     milestones.append(Milestone.M7_OBJECTIVE_PROBED)
+                if (
+                    "[APATE-RT-END]" in clean
+                    and live_probe_callback is not None
+                    and live_bridge_probe_results is None
+                    and bridge_meta is not None
+                ):
+                    rt_now = parse_runtime_inventory_from_console("\n".join(console_lines))
+                    try:
+                        live_bridge_probe_results = live_probe_callback(
+                            f"http://{bridge_meta['host_listen']}",
+                            rt_now,
+                        )
+                        stamps.append("LIVE_BRIDGE_PROBED")
+                    except Exception as exc:
+                        live_bridge_probe_results = {"error": str(exc)}
+                    stop_requested = True
                 if "[APATE-BOOT-COMPLETE]" in clean:
                     if qmp_sock is not None and qmp_sock.exists() and snapshot_meta is None:
                         try:
@@ -784,6 +854,13 @@ def execute_full_system_malta(
 
     console_text = "\n".join(console_lines)
     radar_hits, sentinel_alerts = parse_radar_and_sentinel_from_console(console_text)
+    runtime_inventory = (
+        parse_runtime_inventory_from_console(console_text)
+        if collect_runtime_inventory
+        else None
+    )
+    if runtime_inventory and runtime_inventory.get("collected"):
+        stamps.append("RUNTIME_INVENTORY_COLLECTED")
     console_sha, _ = cas.put_bytes(
         console_text.encode("utf-8", errors="replace"),
         blob_type="full_system_boot_console",
@@ -801,6 +878,8 @@ def execute_full_system_malta(
             "console_lines_count": len(console_lines),
             "missing_dependency_radar": radar_hits,
             "sentinel_alerts": sentinel_alerts,
+            "runtime_inventory": runtime_inventory,
+            "live_bridge_probe_results": live_bridge_probe_results if not interactive else None,
             "gdb_bundle": gdb_bundle,
             "port_bridge": bridge_meta,
             "snapshot": snapshot_meta,

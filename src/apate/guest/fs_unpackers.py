@@ -464,12 +464,12 @@ def extract_ubifs_to_dir(
             continue
 
         if ntype == _UBIFS_INO_NODE and nlen >= 160:
-            # key(16) @24 -> ino = key0 & 0xffffffff
+            # struct ubifs_ino_node: ch(24) key(16) creat_sqnum(8) size(8)
+            # atime/ctime/mtime sec(24) nsec(12) nlink(4) uid(4) gid(4) mode(4)@104 flags(4) data_len(4)@112
             ino = struct.unpack_from("<I", vol_bytes, idx + 24)[0]
-            # size(8) @48, mode(4) @88, data_len(4) @124, data starts @160
             size = struct.unpack_from("<Q", vol_bytes, idx + 48)[0]
-            mode = struct.unpack_from("<I", vol_bytes, idx + 88)[0]
-            data_len = struct.unpack_from("<I", vol_bytes, idx + 124)[0]
+            mode = struct.unpack_from("<I", vol_bytes, idx + 104)[0]
+            data_len = struct.unpack_from("<I", vol_bytes, idx + 112)[0]
             sym_data = vol_bytes[idx + 160 : min(idx + nlen, idx + 160 + data_len)]
             prev = inodes.get(ino)
             if prev is None or sqnum >= prev[0]:

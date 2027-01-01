@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import queue
+import select
 import socket
 import struct
 import threading
@@ -212,20 +213,43 @@ class LocalPortBridge:
         try:
             guest.settimeout(5.0)
             guest.connect(str(sock_path))
-            client.settimeout(5.0)
+            client.setblocking(False)
+            guest.setblocking(False)
+            got_response = False
+            last_guest_rx = 0.0
+            started = time.monotonic()
             while not self._stop.is_set():
-                data = client.recv(16384)
-                if not data:
+                if time.monotonic() - started > 8.0:
                     break
-                if self._pcap:
-                    self._pcap.record_tcp_payload(data, True, client_port, self.guest_port)
-                guest.sendall(data)
-                resp = guest.recv(16384)
-                if not resp:
+                if got_response and (time.monotonic() - last_guest_rx) >= 0.35:
                     break
-                if self._pcap:
-                    self._pcap.record_tcp_payload(resp, False, client_port, self.guest_port)
-                client.sendall(resp)
+                rlist, _, _ = select.select([client, guest], [], [], 0.15)
+                if not rlist:
+                    continue
+                if client in rlist:
+                    try:
+                        data = client.recv(16384)
+                    except BlockingIOError:
+                        data = None
+                    if data is not None:
+                        if not data:
+                            break
+                        if self._pcap:
+                            self._pcap.record_tcp_payload(data, True, client_port, self.guest_port)
+                        guest.sendall(data)
+                if guest in rlist:
+                    try:
+                        resp = guest.recv(16384)
+                    except BlockingIOError:
+                        resp = None
+                    if resp is not None:
+                        if not resp:
+                            break
+                        if self._pcap:
+                            self._pcap.record_tcp_payload(resp, False, client_port, self.guest_port)
+                        client.sendall(resp)
+                        got_response = True
+                        last_guest_rx = time.monotonic()
         except OSError:
             pass
         finally:
