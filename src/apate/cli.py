@@ -758,6 +758,22 @@ def auto(
             exposed_now = [
                 c for c in pre_corr.get("cves", []) if c.get("reachability") == "EXPOSED_NETWORK_SERVICE"
             ]
+            has_tcp_listener = any(
+                s.get("proto") == "tcp" for s in rt_now.get("listening_sockets", [])
+            )
+            if not has_tcp_listener:
+                return {
+                    "bridge_verification": {
+                        "target_url": live_url,
+                        "via_proxy": eff_proxy_url,
+                        "reachable": False,
+                        "http_status": None,
+                        "error": "no TCP service listening inside VM",
+                        "probes_evaluated": 0,
+                        "evidence_status": "OBSERVED",
+                    },
+                    "probe_outcomes": {},
+                }
             return run_live_bridge_verification(
                 exposed_cves=exposed_now,
                 live_base_url=live_url,

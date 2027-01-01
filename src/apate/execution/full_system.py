@@ -638,12 +638,16 @@ def execute_full_system_malta(
                 n_ch = 1
                 fsock = tmp_path / "fwd0.sock"
                 fwd_socks.append(fsock)
-                cmd.extend(
-                    [
-                        "-serial", "stdio",
-                        "-serial", f"unix:{fsock},server=on,wait=off",
-                    ]
-                )
+                # Avoid `-nographic` + `-serial stdio` conflict in QEMU Malta:
+                # replace `-nographic` with `-display none` + explicit serial0 (console) and serial1 (bridge)
+                if "-nographic" in cmd:
+                    cmd.remove("-nographic")
+                cmd.extend(["-display", "none"])
+                if interactive:
+                    cmd.extend(["-serial", "mon:stdio"])
+                else:
+                    cmd.extend(["-monitor", "none", "-serial", "stdio"])
+                cmd.extend(["-serial", f"unix:{fsock},server=on,wait=off"])
                 transport_label = "uart-ttyS1-zero-slirp"
             pcap_file = (runtime_dir or tmp_path) / f"{experiment_id}_port{guest_target_port}.pcap"
             bridge = LocalPortBridge(
@@ -781,6 +785,12 @@ def execute_full_system_malta(
                             rt_now,
                         )
                         stamps.append("LIVE_BRIDGE_PROBED")
+                        if (
+                            isinstance(live_bridge_probe_results, dict)
+                            and (live_bridge_probe_results.get("bridge_verification") or {}).get("reachable")
+                            and Milestone.M7_OBJECTIVE_PROBED not in milestones
+                        ):
+                            milestones.append(Milestone.M7_OBJECTIVE_PROBED)
                     except Exception as exc:
                         live_bridge_probe_results = {"error": str(exc)}
                     stop_requested = True

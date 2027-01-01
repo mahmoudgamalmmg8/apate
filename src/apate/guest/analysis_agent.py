@@ -264,9 +264,19 @@ def _inspect_directory_tree(
             except OSError:
                 continue
 
-            if content[:4] == ELF_MAGIC and len(elf_samples) < 12:
+            # Sample ELF ISA strictly from standard Linux userspace binary/library paths
+            # (skipping kernel modules and Wi-Fi/DSP coprocessor firmware blobs like /athwlan.out or /lib/firmware/*)
+            in_userspace_exec_dir = rel.startswith(
+                ("bin/", "sbin/", "usr/bin/", "usr/sbin/", "lib/", "usr/lib/")
+            ) and not rel.startswith("lib/firmware/")
+            if (
+                content[:4] == ELF_MAGIC
+                and in_userspace_exec_dir
+                and not rel.endswith((".ko", ".out", ".fw"))
+                and len(elf_samples) < 12
+            ):
                 elf = inspect_elf_bytes(content)
-                if elf is not None and not rel.endswith(".ko"):
+                if elf is not None:
                     elf_samples.append(
                         {
                             "path": f"/{rel}",
@@ -288,6 +298,110 @@ def _inspect_directory_tree(
         "nvram_keys": sorted(nvram_set),
         "symlink_warnings": symlink_warnings,
     }
+
+
+def _extract_embedded_initramfs_from_uimages(
+    raw_firmware: bytes,
+    max_expanded_bytes: int = 48 * 1024 * 1024,
+) -> tuple[bytes, str] | None:
+    """Decompress Linux uImage kernel payloads and locate an embedded CPIO initramfs.
+
+    Supports standard Linux kernel initramfs formats (uncompressed CPIO newc `070701`,
+    gzip, xz, and LZMA_ALONE streaming initramfs with `0xffffffffffffffff` size).
+    """
+    import gzip
+    import lzma
+    import zlib
+
+    pos = 0
+    tried = 0
+    while tried < 4:
+        uoff = raw_firmware.find(UIMAGE_MAGIC, pos)
+        if uoff == -1 or uoff + 64 >= len(raw_firmware):
+            break
+        pos = uoff + 4
+        tried += 1
+        ih_size, _ld, _ep, _dcrc, _os, _arch, ih_type, ih_comp = struct.unpack_from(
+            ">IIIIBBBB", raw_firmware, uoff + 12
+        )
+        if ih_type != 2 or ih_size < 65536 or uoff + 64 + ih_size > len(raw_firmware) + 64:
+            continue
+        payload = raw_firmware[uoff + 64 : min(len(raw_firmware), uoff + 64 + ih_size)]
+        try:
+            if ih_comp == 3:  # LZMA
+                dec = lzma.LZMADecompressor().decompress(payload, max_length=max_expanded_bytes)
+            elif ih_comp == 1:  # GZIP
+                dec = gzip.decompress(payload)[:max_expanded_bytes]
+            elif ih_comp == 0:  # NONE
+                dec = payload
+            else:
+                continue
+        except Exception:
+            continue
+
+        # 1. Check for embedded streaming LZMA_ALONE initramfs (dict + 8B 0xff size)
+        marker = b"\xff\xff\xff\xff\xff\xff\xff\xff"
+        mpos = 0
+        while True:
+            mi = dec.find(marker, mpos)
+            if mi == -1:
+                break
+            mpos = mi + 8
+            if mi < 5:
+                continue
+            cand = mi - 5
+            props = dec[cand]
+            dict_sz = struct.unpack_from("<I", dec, cand + 1)[0]
+            if props <= 0xE0 and 4096 <= dict_sz <= 64 * 1024 * 1024 and (dict_sz & (dict_sz - 1)) == 0:
+                try:
+                    inner = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(
+                        dec[cand:], max_length=max_expanded_bytes
+                    )
+                    if inner.startswith(b"070701") and len(inner) >= 4096:
+                        return inner, f"uImage@0x{uoff:x}:lzma_initramfs@0x{cand:x}"
+                except Exception:
+                    pass
+
+        # 2. Check for embedded XZ initramfs
+        xpos = 0
+        while True:
+            xi = dec.find(b"\xfd7zXZ\x00", xpos)
+            if xi == -1:
+                break
+            xpos = xi + 6
+            try:
+                inner = lzma.LZMADecompressor().decompress(dec[xi:], max_length=max_expanded_bytes)
+                if inner.startswith(b"070701") and len(inner) >= 4096:
+                    return inner, f"uImage@0x{uoff:x}:xz_initramfs@0x{xi:x}"
+            except Exception:
+                pass
+
+        # 3. Check for embedded GZIP initramfs
+        gpos = 0
+        while True:
+            gi = dec.find(b"\x1f\x8b\x08", gpos)
+            if gi == -1:
+                break
+            gpos = gi + 3
+            try:
+                inner = zlib.decompress(dec[gi:], 16 + zlib.MAX_WBITS)[:max_expanded_bytes]
+                if inner.startswith(b"070701") and len(inner) >= 4096:
+                    return inner, f"uImage@0x{uoff:x}:gzip_initramfs@0x{gi:x}"
+            except Exception:
+                pass
+
+        # 4. Check for raw uncompressed CPIO initramfs (skip kernel string literal "070701\x00")
+        cpos = 0
+        while True:
+            ci = dec.find(b"070701", cpos)
+            if ci == -1 or ci + 110 > len(dec):
+                break
+            cpos = ci + 6
+            hdr_tail = dec[ci + 6 : ci + 110]
+            if all(ch in b"0123456789abcdefABCDEF" for ch in hdr_tail):
+                return dec[ci:], f"uImage@0x{uoff:x}:raw_cpio_initramfs@0x{ci:x}"
+
+    return None
 
 
 def _safe_inspect_squashfs_rootfs(sqfs_bytes: bytes) -> dict[str, Any] | None:
@@ -1075,8 +1189,19 @@ def run_guest_analysis_to_frames(
 
     if not has_rootfs:
         cpio_pos = raw_firmware.find(b"070701")
+        cpio_span = ""
+        c_bytes: bytes | None = None
         if cpio_pos != -1 and cpio_pos < 65536:
             c_bytes = raw_firmware[cpio_pos:]
+            cpio_span = f"0x{cpio_pos:x}..0x{len(raw_firmware):x}"
+        else:
+            emb = _extract_embedded_initramfs_from_uimages(
+                raw_firmware, max_expanded_bytes=max_expanded_bytes
+            )
+            if emb is not None:
+                c_bytes, cpio_span = emb
+
+        if c_bytes is not None:
             c_sha = hashlib.sha256(c_bytes).hexdigest()
             blob_payloads.append((c_sha, c_bytes))
             with tempfile.TemporaryDirectory(prefix="apate-guest-cpio-") as td:
@@ -1085,12 +1210,13 @@ def run_guest_analysis_to_frames(
                 if cdir.exists() and any(cdir.iterdir()):
                     tree = _inspect_directory_tree(cdir)
                     fe = tree["elf_samples"][0]["elf"] if tree["elf_samples"] else None
+                    rootfs_comp_id = "comp-rootfs-cpio-01"
                     components.append(
                         {
-                            "component_id": "comp-rootfs-cpio-01",
+                            "component_id": rootfs_comp_id,
                             "package_id": package_id,
                             "role": "LINUX_USERSPACE",
-                            "origin_span": f"0x{cpio_pos:x}..0x{len(raw_firmware):x}",
+                            "origin_span": cpio_span,
                             "target_isa": fe["isa"] if fe else "UNKNOWN",
                             "abi": fe["abi"] if fe else None,
                             "endianness": fe["endianness"] if fe else None,
@@ -1099,13 +1225,30 @@ def run_guest_analysis_to_frames(
                             "extracted_blob_ref": c_sha,
                             "metadata": {
                                 "unpacked_in_guest": True,
-                                "extractor_used": "apate-cpio-py",
+                                "extractor_used": "apate-cpio-initramfs-py",
                                 "file_count": len(tree["files"]),
                                 "init_candidates": tree["init_candidates"],
                                 "web_services": tree["web_services"],
+                                "kernel_modules_count": len(tree["kernel_modules"]),
                             },
                         }
                     )
+                    for idx, sample in enumerate(tree["elf_samples"][:5]):
+                        elf = sample["elf"]
+                        evidence.append(
+                            {
+                                "evidence_id": f"ev-cpio-elf-{idx + 1:02d}",
+                                "component_id": rootfs_comp_id,
+                                "claim_key": "target_isa",
+                                "claim_value": elf["isa"],
+                                "claim_scope": "DECLARED_EXECUTABLE_FORMAT",
+                                "observation_modality": "STATIC_STRUCTURAL_DECLARATION",
+                                "origin_artifact": f"{rootfs_comp_id}:{sample['path']}@{elf['header_span']}",
+                                "detector_id": "det-apate-elf-1.0",
+                                "artifact_lineage": ["extract:cpio_initramfs"],
+                                "claim_derivation_parents": [],
+                            }
+                        )
                     has_rootfs = True
 
     if not has_rootfs:

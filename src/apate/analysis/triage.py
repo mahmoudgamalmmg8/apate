@@ -268,6 +268,125 @@ def _parse_passwd_shadow(root_dir: Path, redact_hashes: bool = False) -> list[di
     return accounts
 
 
+_PKG_NAME_ALIASES: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"^(?:lib)?openssl"), "openssl"),
+    (re.compile(r"^(?:lib)?wolfssl"), "wolfssl"),
+    (re.compile(r"^(?:lib)?mbedtls"), "mbedtls"),
+    (re.compile(r"^(?:lib)?curl"), "curl"),
+    (re.compile(r"^dnsmasq"), "dnsmasq"),
+    (re.compile(r"^dropbear"), "dropbear"),
+    (re.compile(r"^busybox"), "busybox"),
+    (re.compile(r"^uhttpd"), "uhttpd"),
+    (re.compile(r"^lighttpd"), "lighttpd"),
+    (re.compile(r"^nginx"), "nginx"),
+    (re.compile(r"^mini[_-]?httpd"), "mini_httpd"),
+    (re.compile(r"^miniupnpd"), "miniupnpd"),
+    (re.compile(r"^hostapd|^wpad"), "hostapd"),
+    (re.compile(r"^openvpn"), "openvpn"),
+    (re.compile(r"^openssh"), "openssh"),
+    (re.compile(r"^libxml2"), "libxml2"),
+    (re.compile(r"^zlib|^libz$"), "zlib"),
+    (re.compile(r"^libexpat|^expat"), "expat"),
+    (re.compile(r"^libsqlite|^sqlite"), "sqlite"),
+    (re.compile(r"^liblua|^lua"), "lua"),
+    (re.compile(r"^mosquitto"), "mosquitto"),
+    (re.compile(r"^samba"), "samba"),
+    (re.compile(r"^vsftpd"), "vsftpd"),
+    (re.compile(r"^ppp"), "pppd"),
+    (re.compile(r"^tcpdump"), "tcpdump"),
+]
+
+
+def _normalize_pkg_name(raw_pkg: str) -> str:
+    low = raw_pkg.strip().lower()
+    for pat, canon in _PKG_NAME_ALIASES:
+        if pat.match(low):
+            return canon
+    return low
+
+
+def _resolve_opkg_evidence_path(root_dir: Path, raw_pkg: str, canon_name: str) -> str:
+    info_list = root_dir / "usr" / "lib" / "opkg" / "info" / f"{raw_pkg}.list"
+    if info_list.is_file():
+        lines = [ln.strip() for ln in info_list.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        for pref in ("/usr/sbin/", "/sbin/", "/usr/bin/", "/bin/", "/usr/lib/", "/lib/"):
+            for ln in lines:
+                if ln.startswith(pref) and (".so" in ln or not ln.endswith("/")):
+                    return ln
+        if lines:
+            return lines[0]
+    for cand in (f"usr/sbin/{canon_name}", f"sbin/{canon_name}", f"usr/bin/{canon_name}", f"bin/{canon_name}"):
+        if (root_dir / cand).exists():
+            return f"/{cand}"
+    return f"/usr/lib/opkg/status#{raw_pkg}"
+
+
+def _parse_package_manager_sbom(root_dir: Path) -> list[dict[str, Any]]:
+    """Extract exact OBSERVED SBOM entries from standard Linux package databases (opkg, dpkg, apk)."""
+    out: list[dict[str, Any]] = []
+    # 1. opkg (/usr/lib/opkg/status) & dpkg (/var/lib/dpkg/status)
+    for rel_status, pm in (("usr/lib/opkg/status", "opkg"), ("var/lib/dpkg/status", "dpkg")):
+        sp = root_dir / rel_status
+        if not sp.is_file():
+            continue
+        cur_pkg = ""
+        cur_ver = ""
+        for ln in sp.read_text(encoding="utf-8", errors="replace").splitlines() + [""]:
+            if not ln.strip():
+                if cur_pkg and cur_ver:
+                    canon = _normalize_pkg_name(cur_pkg)
+                    # Skip pure kernel module packages (kmod-*) from userspace CVE SBOM noise
+                    if not cur_pkg.startswith("kmod-"):
+                        ev_path = (
+                            _resolve_opkg_evidence_path(root_dir, cur_pkg, canon)
+                            if pm == "opkg"
+                            else f"/{rel_status}#{cur_pkg}"
+                        )
+                        out.append(
+                            {
+                                "type": "library" if cur_pkg.startswith("lib") or canon in {"openssl", "wolfssl", "mbedtls", "zlib", "libxml2", "expat", "curl", "sqlite"} else "application",
+                                "name": canon,
+                                "version": cur_ver.split("-", 1)[0],
+                                "purl": f"pkg:{pm}/{cur_pkg}@{cur_ver}",
+                                "evidence_path": ev_path,
+                                "evidence_status": EvidenceStatus.OBSERVED.value,
+                            }
+                        )
+                cur_pkg = ""
+                cur_ver = ""
+            elif ln.startswith("Package:"):
+                cur_pkg = ln.split(":", 1)[1].strip()
+            elif ln.startswith("Version:"):
+                cur_ver = ln.split(":", 1)[1].strip()
+
+    # 2. Alpine apk (/lib/apk/db/installed)
+    apk_p = root_dir / "lib" / "apk" / "db" / "installed"
+    if apk_p.is_file():
+        cur_pkg = ""
+        cur_ver = ""
+        for ln in apk_p.read_text(encoding="utf-8", errors="replace").splitlines() + [""]:
+            if not ln.strip():
+                if cur_pkg and cur_ver:
+                    canon = _normalize_pkg_name(cur_pkg)
+                    out.append(
+                        {
+                            "type": "library" if cur_pkg.startswith("lib") else "application",
+                            "name": canon,
+                            "version": cur_ver.split("-", 1)[0],
+                            "purl": f"pkg:apk/{cur_pkg}@{cur_ver}",
+                            "evidence_path": f"/lib/apk/db/installed#{cur_pkg}",
+                            "evidence_status": EvidenceStatus.OBSERVED.value,
+                        }
+                    )
+                cur_pkg = ""
+                cur_ver = ""
+            elif ln.startswith("P:"):
+                cur_pkg = ln[2:].strip()
+            elif ln.startswith("V:"):
+                cur_ver = ln[2:].strip()
+    return out
+
+
 def _query_offline_cve_db(cve_db: Path | None, components: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Match fingerprinted SBOM components against a local offline SQLite CVE DB."""
     from apate.analysis.cve_db import match_sbom_against_cve_db
@@ -414,6 +533,12 @@ def run_security_triage_on_dir(
                             "evidence_path": rel_slash,
                             "evidence_status": EvidenceStatus.OBSERVED.value,
                         }
+
+    # Merge exact package-manager SBOM entries (opkg, dpkg, apk) without duplicating binary hits
+    for pm_comp in _parse_package_manager_sbom(root_dir):
+        key = (pm_comp["name"], pm_comp["version"])
+        if key not in sbom_seen:
+            sbom_seen[key] = pm_comp
 
     # Sort ELFs: network-facing first, then highest hardening_risk_score
     elf_findings.sort(key=lambda x: (not x["network_facing"], -x["hardening_risk_score"], x["path"]))
