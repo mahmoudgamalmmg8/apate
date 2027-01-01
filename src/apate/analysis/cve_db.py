@@ -13,10 +13,13 @@ Supported official sources (user-invoked via `apate cve sync`):
 from __future__ import annotations
 
 import csv
+import io
 import json
+import math
 import re
 import sqlite3
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +28,7 @@ from apate.models.enums import EvidenceStatus
 
 DEBIAN_TRACKER_URL = "https://security-tracker.debian.org/tracker/data/json"
 CISA_KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+OSV_DEBIAN_ZIP_URL = "https://osv-vulnerabilities.storage.googleapis.com/Debian/all.zip"
 
 # Map Debian source package names -> APATE SBOM component names
 _DEBIAN_PKG_MAP: dict[str, str] = {
@@ -70,6 +74,61 @@ _DEBIAN_PKG_MAP: dict[str, str] = {
 }
 
 _VER_TOKEN_RE = re.compile(r"(\d+)|([a-zA-Z]+)")
+
+
+def compute_cvss3_base_score(vector: str) -> float | None:
+    """Compute exact FIRST.org CVSS v3.0/v3.1 Base Score from a CVSS vector string."""
+    if not vector or not vector.startswith(("CVSS:3.0/", "CVSS:3.1/")):
+        return None
+    metrics: dict[str, str] = {}
+    for part in vector.split("/")[1:]:
+        if ":" in part:
+            k, v = part.split(":", 1)
+            metrics[k] = v
+    try:
+        av = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.20}[metrics["AV"]]
+        ac = {"L": 0.77, "H": 0.44}[metrics["AC"]]
+        scope_changed = metrics["S"] == "C"
+        pr_map = (
+            {"N": 0.85, "L": 0.68, "H": 0.50}
+            if scope_changed
+            else {"N": 0.85, "L": 0.62, "H": 0.27}
+        )
+        pr = pr_map[metrics["PR"]]
+        ui = {"N": 0.85, "R": 0.62}[metrics["UI"]]
+        cia = {"N": 0.0, "L": 0.22, "H": 0.56}
+        c, i, a = cia[metrics["C"]], cia[metrics["I"]], cia[metrics["A"]]
+    except KeyError:
+        return None
+
+    iss = 1.0 - ((1.0 - c) * (1.0 - i) * (1.0 - a))
+    if iss <= 0:
+        return 0.0
+    impact = (
+        7.52 * (iss - 0.029) - 3.25 * ((iss - 0.02) ** 15)
+        if scope_changed
+        else 6.42 * iss
+    )
+    if impact <= 0:
+        return 0.0
+    exploitability = 8.22 * av * ac * pr * ui
+    raw = (
+        min(1.08 * (impact + exploitability), 10.0)
+        if scope_changed
+        else min(impact + exploitability, 10.0)
+    )
+    # FIRST.org Roundup: smallest number to 1 decimal >= raw
+    return math.ceil(round(raw * 100000) / 10000.0) / 10.0
+
+
+def severity_from_cvss(score: float) -> str:
+    if score >= 9.0:
+        return "CRITICAL"
+    if score >= 7.0:
+        return "HIGH"
+    if score >= 4.0:
+        return "MEDIUM"
+    return "LOW"
 
 
 def parse_version_tuple(ver: str) -> tuple[tuple[int, int | str], ...]:
@@ -130,6 +189,7 @@ def init_cve_db(db_path: Path) -> sqlite3.Connection:
             version_prefix TEXT NOT NULL DEFAULT '',
             fixed_version TEXT NOT NULL DEFAULT '',
             severity TEXT NOT NULL DEFAULT 'MEDIUM',
+            cvss_score REAL DEFAULT NULL,
             in_kev INTEGER NOT NULL DEFAULT 0,
             summary TEXT NOT NULL DEFAULT '',
             source TEXT NOT NULL DEFAULT 'local',
@@ -137,6 +197,10 @@ def init_cve_db(db_path: Path) -> sqlite3.Connection:
         )
         """
     )
+    # Gracefully migrate existing databases created prior to cvss_score column
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(cves)").fetchall()}
+    if "cvss_score" not in cols:
+        conn.execute("ALTER TABLE cves ADD COLUMN cvss_score REAL DEFAULT NULL")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_cves_product ON cves(product)")
     conn.execute(
         """
@@ -154,6 +218,7 @@ def sync_cve_db(
     db_path: Path,
     include_debian: bool = True,
     include_kev: bool = True,
+    include_osv: bool = True,
     all_packages: bool = False,
     timeout_sec: int = 45,
 ) -> dict[str, Any]:
@@ -162,6 +227,7 @@ def sync_cve_db(
     kev_set: set[str] = set()
     kev_rows: list[tuple[Any, ...]] = []
     deb_rows: list[tuple[Any, ...]] = []
+    osv_cvss: dict[str, float] = {}
 
     if include_kev:
         req = urllib.request.Request(CISA_KEV_URL, headers={"User-Agent": "apate-cve-sync/0.2"})
@@ -211,21 +277,23 @@ def sync_cve_db(
                 if not isinstance(releases, dict):
                     continue
 
-                # Pick earliest clean upstream fixed version across Debian releases + highest severity
+                # Pick earliest clean upstream fixed version across Debian releases + highest urgency
                 fixed_candidates: list[str] = []
-                best_sev = "MEDIUM"
+                best_sev = ""
                 sev_rank = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
                 for rel_info in releases.values():
                     if not isinstance(rel_info, dict):
                         continue
                     urg = str(rel_info.get("urgency", "")).lower().replace("**", "")
-                    mapped = sev_map.get(urg, "MEDIUM")
-                    if sev_rank.get(mapped, 0) > sev_rank.get(best_sev, 0):
+                    mapped = sev_map.get(urg, "")
+                    if mapped and sev_rank.get(mapped, 0) > sev_rank.get(best_sev, 0):
                         best_sev = mapped
                     fver = str(rel_info.get("fixed_version", "")).strip()
                     if fver and fver != "0":
                         fixed_candidates.append(fver)
 
+                if not best_sev:
+                    best_sev = "MEDIUM"
                 if not fixed_candidates:
                     continue
                 # Use minimum fixed version so older versions are flagged conservatively
@@ -255,6 +323,34 @@ def sync_cve_db(
                     )
                 )
 
+    if include_osv:
+        wanted_cves = {r[0] for r in deb_rows}
+        if not wanted_cves:
+            wanted_cves = {r[0] for r in conn.execute("SELECT DISTINCT cve_id FROM cves").fetchall()}
+        if wanted_cves:
+            req = urllib.request.Request(OSV_DEBIAN_ZIP_URL, headers={"User-Agent": "apate-cve-sync/0.2"})
+            with urllib.request.urlopen(req, timeout=max(timeout_sec, 60)) as resp:
+                zbytes = resp.read()
+            with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
+                for name in zf.namelist():
+                    if not name.endswith(".json"):
+                        continue
+                    # Fast filename pre-filter (OSV Debian IDs are DEBIAN-CVE-YYYY-NNNNN.json)
+                    cid_guess = name.rsplit("/", 1)[-1].removesuffix(".json").removeprefix("DEBIAN-")
+                    if cid_guess not in wanted_cves:
+                        continue
+                    try:
+                        obj = json.loads(zf.read(name).decode("utf-8", errors="replace"))
+                    except Exception:
+                        continue
+                    scores: list[float] = []
+                    for sev_item in obj.get("severity", []) or []:
+                        sc = compute_cvss3_base_score(str(sev_item.get("score", "")))
+                        if sc is not None:
+                            scores.append(sc)
+                    if scores:
+                        osv_cvss[cid_guess] = max(scores)
+
     with conn:
         if deb_rows:
             conn.executemany(
@@ -265,6 +361,13 @@ def sync_cve_db(
                 """,
                 deb_rows,
             )
+        if osv_cvss:
+            for cid, sc in osv_cvss.items():
+                sev_lbl = severity_from_cvss(sc)
+                conn.execute(
+                    "UPDATE cves SET cvss_score=?, severity=CASE WHEN in_kev=1 THEN 'CRITICAL' ELSE ? END WHERE cve_id=?",
+                    (sc, sev_lbl, cid),
+                )
         if kev_rows:
             # Update in_kev flag for matching existing CVEs without creating wildcard false positives
             for cid in kev_set:
@@ -277,16 +380,22 @@ def sync_cve_db(
             "INSERT OR REPLACE INTO cve_db_meta (key, value) VALUES ('kev_count', ?)",
             (str(len(kev_set)),),
         )
+        conn.execute(
+            "INSERT OR REPLACE INTO cve_db_meta (key, value) VALUES ('cvss_enriched', ?)",
+            (str(len(osv_cvss)),),
+        )
 
     total = conn.execute("SELECT COUNT(*) FROM cves").fetchone()[0]
     products = conn.execute("SELECT COUNT(DISTINCT product) FROM cves").fetchone()[0]
     kev_matched = conn.execute("SELECT COUNT(*) FROM cves WHERE in_kev=1").fetchone()[0]
+    cvss_total = conn.execute("SELECT COUNT(*) FROM cves WHERE cvss_score IS NOT NULL").fetchone()[0]
     conn.close()
     return {
         "db_path": str(db_path),
         "total_cves": total,
         "products_covered": products,
         "kev_flagged": kev_matched,
+        "cvss_enriched": cvss_total,
         "synced_at": utc_now_iso(),
     }
 
@@ -392,12 +501,14 @@ def match_sbom_against_cve_db(
         has_fixed = "fixed_version" in cols
         has_kev = "in_kev" in cols
         has_src = "source" in cols
+        has_cvss = "cvss_score" in cols
 
         fixed_col = "fixed_version" if has_fixed else "''"
         kev_col = "in_kev" if has_kev else "0"
         src_col = "source" if has_src else "'local'"
+        cvss_col = "cvss_score" if has_cvss else "NULL"
         sel = (
-            f"SELECT cve_id, version_prefix, {fixed_col}, severity, {kev_col}, summary, {src_col} "
+            f"SELECT cve_id, version_prefix, {fixed_col}, severity, {cvss_col}, {kev_col}, summary, {src_col} "
             "FROM cves WHERE lower(product)=?"
         )
         for comp in sbom_components:
@@ -408,7 +519,7 @@ def match_sbom_against_cve_db(
                 continue
             comp_hits: list[dict[str, Any]] = []
             seen_ids: set[str] = set()
-            for cve_id, vpref, fver, sev, in_kev, summary, src in conn.execute(sel, (prod,)).fetchall():
+            for cve_id, vpref, fver, sev, cvss_sc, in_kev, summary, src in conn.execute(sel, (prod,)).fetchall():
                 if cve_id in seen_ids:
                     continue
                 # Avoid cross-branch false positives for OpenSSL (1.0 vs 1.1 vs 3.x)
@@ -427,6 +538,7 @@ def match_sbom_against_cve_db(
                             "evidence_path": ev_path,
                             "fixed_version": fver or None,
                             "severity": str(sev).upper(),
+                            "cvss_score": float(cvss_sc) if cvss_sc is not None else None,
                             "in_kev": bool(in_kev),
                             "summary": summary,
                             "source": src,
@@ -434,7 +546,12 @@ def match_sbom_against_cve_db(
                         }
                     )
             comp_hits.sort(
-                key=lambda x: (not x["in_kev"], sev_order.get(x["severity"], 9), x["cve_id"]),
+                key=lambda x: (
+                    not x["in_kev"],
+                    sev_order.get(x["severity"], 9),
+                    -(x["cvss_score"] or 0.0),
+                    x["cve_id"],
+                ),
             )
             hits.extend(comp_hits[:max_per_component])
     except sqlite3.Error:

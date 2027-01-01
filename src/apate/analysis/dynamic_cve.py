@@ -264,6 +264,15 @@ def run_safe_cve_probes(
                     "probe_file": pfile_name,
                     "evidence_status": EvidenceStatus.OBSERVED.value,
                 }
+            # Banner-only probes (`can_prove_fixed: false`) must NOT falsely claim a CVE is
+            # patched when a daemon simply hides its Server header — report PROBE_INCONCLUSIVE.
+            if spec.get("can_prove_fixed", True) is False:
+                return {
+                    "classification": "PROBE_INCONCLUSIVE",
+                    "http_status": status_code,
+                    "probe_file": pfile_name,
+                    "evidence_status": EvidenceStatus.UNKNOWN.value,
+                }
             return {
                 "classification": "LIKELY_BACKPORTED_FIXED",
                 "http_status": status_code,
@@ -454,6 +463,7 @@ def correlate_dynamic_cves(
             bucket_rank.get(x["reachability"], 9),
             not x.get("in_kev", False),
             sev_rank.get(x.get("severity", "MEDIUM"), 9),
+            -(float(x["cvss_score"]) if x.get("cvss_score") is not None else 0.0),
             _cve_year_desc(x["cve_id"]),
             x["cve_id"],
         )
@@ -514,7 +524,9 @@ def render_dynamic_cve_html(report: dict[str, Any]) -> str:
         f"<tr><td><strong>{html.escape(c['cve_id'])}</strong>"
         f"{' <span style=\"color:#dc2626\">[KEV]</span>' if c.get('in_kev') else ''}</td>"
         f"<td style='color:{color_map.get(c['reachability'], '#111')};font-weight:bold'>{html.escape(c['reachability'])}</td>"
-        f"<td>{html.escape(c['severity'])}</td>"
+        f"<td>{html.escape(c['severity'])}"
+        + (f" ({c['cvss_score']:.1f})" if c.get("cvss_score") is not None else "")
+        + "</td>"
         f"<td>{html.escape(c['component'])} {html.escape(c['version'])}</td>"
         f"<td><code>{html.escape(c.get('evidence_path') or '-')}</code></td>"
         f"<td>{html.escape(', '.join(map(str, c['exposed_ports'])) or '-')}</td>"

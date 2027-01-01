@@ -11,12 +11,14 @@ import unittest
 from pathlib import Path
 
 from apate.analysis.cve_db import (
+    compute_cvss3_base_score,
     get_cve_db_info,
     import_cves_from_file,
     init_cve_db,
     is_version_vulnerable,
     match_sbom_against_cve_db,
     parse_version_tuple,
+    severity_from_cvss,
 )
 from apate.analysis.dynamic_cve import (
     correlate_dynamic_cves,
@@ -146,6 +148,67 @@ class TestOfflineCveDb(unittest.TestCase):
             info = get_cve_db_info(db_path)
             self.assertTrue(info["exists"])
             self.assertEqual(info["total_cves"], 0)
+
+    def test_cvss3_base_score_and_severity_mapping(self) -> None:
+        # Classic CVSS 3.1 Critical 9.8 vector (AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H)
+        sc = compute_cvss3_base_score("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")
+        self.assertEqual(sc, 9.8)
+        self.assertEqual(severity_from_cvss(sc), "CRITICAL")
+        # High 7.5 (DoS only)
+        sc_dos = compute_cvss3_base_score("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H")
+        self.assertEqual(sc_dos, 7.5)
+        self.assertEqual(severity_from_cvss(sc_dos), "HIGH")
+        # Invalid vector returns None safely
+        self.assertIsNone(compute_cvss3_base_score("NOT_A_VECTOR"))
+
+    def test_opkg_dpkg_apk_sbom_and_coprocessor_elf_skip(self) -> None:
+        from apate.analysis.triage import run_security_triage_on_dir
+        from apate.guest.analysis_agent import _inspect_directory_tree
+
+        with tempfile.TemporaryDirectory() as td:
+            rfs = Path(td) / "rootfs"
+            (rfs / "usr" / "lib" / "opkg" / "info").mkdir(parents=True)
+            (rfs / "usr" / "sbin").mkdir(parents=True)
+            (rfs / "bin").mkdir(parents=True)
+            (rfs / "lib" / "firmware").mkdir(parents=True)
+
+            # Minimal valid ELF32 MIPS BE in /bin/busybox vs Xtensa ELF (machine 94) in /athwlan.out & /lib/firmware/
+            mips_elf = b"\x7fELF\x01\x02\x01" + b"\x00" * 9 + b"\x00\x02\x00\x08" + b"\x00" * 44
+            xtensa_elf = b"\x7fELF\x01\x01\x01" + b"\x00" * 9 + b"\x02\x00\x5e\x00" + b"\x00" * 44
+            (rfs / "bin" / "busybox").write_bytes(mips_elf)
+            (rfs / "athwlan.out").write_bytes(xtensa_elf)
+            (rfs / "lib" / "firmware" / "wifi.elf").write_bytes(xtensa_elf)
+            (rfs / "usr" / "sbin" / "dnsmasq").write_bytes(mips_elf)
+
+            (rfs / "usr" / "lib" / "opkg" / "status").write_text(
+                "Package: dnsmasq-full\nVersion: 2.86-1\n\nPackage: kmod-wifi\nVersion: 5.15-1\n",
+                encoding="utf-8",
+            )
+            (rfs / "usr" / "lib" / "opkg" / "info" / "dnsmasq-full.list").write_text(
+                "/usr/sbin/dnsmasq\n", encoding="utf-8"
+            )
+
+            tree = _inspect_directory_tree(rfs)
+            sampled_isas = {s["elf"]["isa"] for s in tree["elf_samples"]}
+            self.assertEqual(sampled_isas, {"mips32be_o32"})
+
+            triage = run_security_triage_on_dir(rfs, {"package_id": "p", "filename": "f.bin", "sha256": "0"})
+            comps = {c["name"]: c for c in triage["sbom_cyclonedx"]["components"]}
+            self.assertIn("dnsmasq", comps)
+            self.assertEqual(comps["dnsmasq"]["version"], "2.86")
+            self.assertEqual(comps["dnsmasq"]["evidence_path"], "/usr/sbin/dnsmasq")
+            self.assertNotIn("kmod-wifi", comps)
+
+    def test_grouped_cli_help_sections(self) -> None:
+        from click.testing import CliRunner
+
+        from apate.cli import main
+
+        res = CliRunner().invoke(main, ["--help"])
+        self.assertEqual(res.exit_code, 0, res.output)
+        self.assertIn("Everyday Commands:", res.output)
+        self.assertIn("Setup & Maintenance:", res.output)
+        self.assertIn("Advanced / Pipeline Commands:", res.output)
 
 
 class TestDynamicCveCorrelation(unittest.TestCase):

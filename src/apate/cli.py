@@ -244,6 +244,8 @@ def _print_dynamic_cve_table(
         reach = c.get("reachability", "UNKNOWN")
         r_sty, r_lbl = reach_style.get(reach, ("white", reach))
         sev = c.get("severity", "MEDIUM")
+        cvss = c.get("cvss_score")
+        sev_lbl = f"{sev} ({cvss:.1f})" if isinstance(cvss, (int, float)) else sev
         s_sty = sev_style.get(sev, "white")
         comp = f"{c.get('component', '')} {c.get('version', '')}".strip()
         ports = ",".join(str(p) for p in c.get("exposed_ports", [])[:3])
@@ -255,7 +257,7 @@ def _print_dynamic_cve_table(
         tbl.add_row(
             cid,
             f"[{r_sty}]{r_lbl}[/{r_sty}]",
-            f"[{s_sty}]{sev}[/{s_sty}]",
+            f"[{s_sty}]{sev_lbl}[/{s_sty}]",
             comp,
             target_col,
             summary or "-",
@@ -269,7 +271,17 @@ def _print_dynamic_cve_table(
 
 
 class ApateGroup(click.Group):
-    """Click group that routes `./apate <firmware_file> [options]` directly to `auto`."""
+    """Click group that routes `./apate <firmware_file> [options]` directly to `auto`
+    and organizes `--help` into Everyday, Setup, and Advanced sections."""
+
+    _COMMAND_SECTIONS: list[tuple[str, list[str]]] = [
+        ("Everyday Commands", ["auto", "triage", "diff", "cve", "snapshot", "shell"]),
+        ("Setup & Maintenance", ["setup", "preflight", "doctor", "purge"]),
+        (
+            "Advanced / Pipeline Commands",
+            ["ingest", "analyze", "profile", "plan", "run", "report", "inspect", "capsule", "worker", "quickstart"],
+        ),
+    ]
 
     def resolve_command(
         self, ctx: click.Context, args: list[str]
@@ -278,6 +290,29 @@ class ApateGroup(click.Group):
             if Path(args[0]).is_file():
                 return super().resolve_command(ctx, ["auto", *args])
         return super().resolve_command(ctx, args)
+
+    def format_commands(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
+        listed: set[str] = set()
+        limit = formatter.width - 6
+        for section_title, names in self._COMMAND_SECTIONS:
+            rows: list[tuple[str, str]] = []
+            for name in names:
+                cmd = self.get_command(ctx, name)
+                if cmd is None or cmd.hidden:
+                    continue
+                listed.add(name)
+                rows.append((name, cmd.get_short_help_str(limit=limit)))
+            if rows:
+                with formatter.section(section_title):
+                    formatter.write_dl(rows)
+        extras = [
+            (n, self.get_command(ctx, n).get_short_help_str(limit=limit))
+            for n in self.list_commands(ctx)
+            if n not in listed and self.get_command(ctx, n) is not None and not self.get_command(ctx, n).hidden
+        ]
+        if extras:
+            with formatter.section("Other Commands"):
+                formatter.write_dl(extras)
 
 
 @click.group(cls=ApateGroup)
@@ -379,6 +414,7 @@ def setup(kernels: bool, check_only: bool) -> None:
         ("busybox.mipseb", "Static MIPS32BE BusyBox shell helper"),
         ("busybox.mipsel", "Static MIPS32LE BusyBox shell helper"),
         ("busybox.armel", "Static ARM32 BusyBox shell helper"),
+        ("busybox.aarch64", "Static ARM64 BusyBox shell helper"),
     ]
     missing_kernels: list[str] = []
     for kf, desc in kernel_files:
@@ -991,7 +1027,7 @@ def auto(
                 f"Target component {scope.target_component_id} "
                 f"(role={target_comp.get('role') if target_comp else 'NONE'}, "
                 f"fs={target_comp.get('filesystem_type') if target_comp else None}) "
-                "is not an unpacked SquashFS/tar Linux rootfs (e.g., kernel-only, JFFS2, or UBIFS)."
+                "is not an unpacked Linux rootfs (e.g., kernel-only, raw flash, or unsupported filesystem)."
             )
         else:
             reason_msg = (
@@ -1013,9 +1049,20 @@ def auto(
     html_path.write_text(render_html_report(rep.to_dict()), encoding="utf-8")
     json_path.write_text(json.dumps(rep.to_dict(), indent=2), encoding="utf-8")
 
+    ms_reached = rep.execution_availability.get("milestones_reached", [])
+    v_val = rep.adequacy_verdict.value
+    if v_val in {"ADEQUATE", "ADEQUATE_WITH_CAVEATS"}:
+        v_note = "VM booted & target service responded live"
+    elif "M6_TARGET_SERVICE_ALIVE" in ms_reached:
+        v_note = "VM booted & daemon alive; no HTTP response on port 80"
+    elif "M4_INIT_RUNNING" in ms_reached:
+        v_note = "VM & Linux shell booted cleanly; no stock web daemon started automatically"
+    else:
+        v_note = "Emulation did not boot; see extracted components & triage output"
+
     console.print(
-        f"\n[cyan]Step 5/5 Report:[/cyan] Verdict=[bold]{rep.adequacy_verdict.value}[/bold] | "
-        f"Milestones={rep.execution_availability.get('milestones_reached', [])}"
+        f"\n[cyan]Step 5/5 Report:[/cyan] Verdict=[bold]{v_val}[/bold] "
+        f"[dim]({v_note})[/dim] | Milestones={ms_reached}"
     )
     console.print(f"  HTML Report: [green]{html_path}[/green]")
     console.print(f"  JSON Report: [green]{json_path}[/green]")
@@ -2015,6 +2062,7 @@ def cve() -> None:
 @click.option("--db", "db_path", type=click.Path(path_type=Path), default=None, help="Target SQLite CVE DB path (default: ~/.local/share/apate/cve_db.sqlite3).")
 @click.option("--no-debian", is_flag=True, default=False, help="Skip Debian Security Tracker JSON feed.")
 @click.option("--no-kev", is_flag=True, default=False, help="Skip CISA Known Exploited Vulnerabilities (KEV) feed.")
+@click.option("--no-osv", is_flag=True, default=False, help="Skip OSV.dev CVSS v3.x numerical score enrichment.")
 @click.option("--all-packages", is_flag=True, default=False, help="Index ALL Debian Security Tracker packages (not only the default embedded Linux set).")
 @click.pass_context
 def cve_sync(
@@ -2022,9 +2070,10 @@ def cve_sync(
     db_path: Path | None,
     no_debian: bool,
     no_kev: bool,
+    no_osv: bool,
     all_packages: bool,
 ) -> None:
-    """Sync real public CVE feeds (Debian Security Tracker + CISA KEV) into local offline SQLite DB."""
+    """Sync real public CVE feeds (Debian Tracker + OSV.dev CVSS + CISA KEV) into local SQLite DB."""
     from apate.analysis.cve_db import default_cve_db_path, sync_cve_db
 
     paths = resolve_workspace(ctx.obj["workspace"])
@@ -2035,6 +2084,7 @@ def cve_sync(
             target,
             include_debian=not no_debian,
             include_kev=not no_kev,
+            include_osv=not no_osv,
             all_packages=all_packages,
         )
     except Exception as exc:
@@ -2043,7 +2093,8 @@ def cve_sync(
     console.print(
         f"[green][OK][/green] Synced [bold]{res['total_cves']}[/bold] CVEs across "
         f"[bold]{res['products_covered']}[/bold] embedded Linux components "
-        f"([red]{res['kev_flagged']} CISA KEV[/red]) -> {res['db_path']}"
+        f"([cyan]{res.get('cvss_enriched', 0)} with CVSS v3[/cyan], "
+        f"[red]{res['kev_flagged']} CISA KEV[/red]) -> {res['db_path']}"
     )
 
 
